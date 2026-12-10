@@ -23,6 +23,8 @@ DEFAULT_MYEMU = MYEMULATOR_DIR / "target" / "release" / "myemu"
 LAUNCH_TIMEOUT_S = 15.0
 COMMAND_TIMEOUT_S = 10.0
 POLL_INTERVAL_S = 0.04
+# How long an ended emulator's log reader gets to take its last lines.
+LOG_DRAIN_TIMEOUT_S = 2.0
 
 
 class MyOSError(RuntimeError):
@@ -94,6 +96,13 @@ class MyOS:
         for line in self._proc.stderr:
             self._log.append(line)
 
+    def _last_words(self) -> str:
+        """The end of the guest log of an emulator that has ended. Its last
+        lines, such as the error that ended it (a port in use, say), may not
+        have been read yet, so the reader gets a moment to finish first."""
+        self._stderr_thread.join(timeout=LOG_DRAIN_TIMEOUT_S)
+        return "".join(self._log[-40:])
+
     @classmethod
     def launch(
         cls, binary_path: str | Path, *, disk: str | Path | None = None,
@@ -123,12 +132,21 @@ class MyOS:
 
     def _request(self, method: str, params: dict[str, Any], *, timeout: float = COMMAND_TIMEOUT_S) -> Any:
         if self._proc.poll() is not None:
-            raise MyOSError(f"myemu exited with {self._proc.returncode}; guest log:\n" + "".join(self._log[-40:]))
+            raise MyOSError(f"myemu exited with {self._proc.returncode}; guest log:\n" + self._last_words())
         request_id = self._next_id
         self._next_id += 1
         assert self._proc.stdin is not None and self._proc.stdout is not None
-        self._proc.stdin.write(json.dumps({"id": request_id, "method": method, "params": params}) + "\n")
-        self._proc.stdin.flush()
+        try:
+            self._proc.stdin.write(json.dumps({"id": request_id, "method": method, "params": params}) + "\n")
+            self._proc.stdin.flush()
+        except BrokenPipeError:
+            # Closing drops what could not be sent, so no later flush fails.
+            try:
+                self._proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            raise MyOSError(f"myemu closed protocol stdin during {method}; guest log:\n"
+                            + self._last_words()) from None
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
@@ -139,7 +157,8 @@ class MyOS:
                 continue
             line = self._proc.stdout.readline()
             if line == "":
-                raise MyOSError(f"myemu closed protocol stdout during {method}")
+                raise MyOSError(f"myemu closed protocol stdout during {method}; guest log:\n"
+                                + self._last_words())
             try:
                 response = json.loads(line)
             except json.JSONDecodeError as error:
