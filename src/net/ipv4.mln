@@ -1,0 +1,189 @@
+/**
+ * IPv4 (RFC 791): the header that carries a packet from one host to another.
+ *
+ *    0                   1                   2                   3
+ *    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |Version|  IHL  |Type of Service|          Total Length         |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |         Identification        |Flags|      Fragment Offset    |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |  Time to Live |    Protocol   |         Header Checksum       |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |                       Source Address                          |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *   |                    Destination Address                        |
+ *   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+ *
+ *   offset  size  field
+ *        0     1  Version (high 4 bits): 4; IHL (low 4 bits): the header's
+ *                 length in 32-bit words, 5 for the 20 bytes above
+ *        1     1  Type of Service (ignored on receipt, 0 when sent)
+ *        2     2  Total Length: header and data, in bytes
+ *        4     2  Identification: tells one sender's packets apart
+ *        6     2  Flags (top 3 bits: reserved, DF "don't fragment", MF "more
+ *                 fragments") and Fragment Offset (low 13 bits, in 8 bytes)
+ *        8     1  Time to Live: each router on the way takes one off
+ *        9     1  Protocol: what the data is (1 ICMP, 17 UDP)
+ *       10     2  Header Checksum (RFC 1071), over these 20 bytes only
+ *       12     4  Source Address
+ *       16     4  Destination Address
+ *       20     -  data
+ *
+ * A packet that begins 45 00 00 54 is version 4 with a 20-byte header, 84
+ * bytes long in all.
+ *
+ * This stack takes only the plain 20-byte header (IHL 5, no options) and
+ * whole packets. It never splits a packet into fragments: it sets DF on what
+ * it sends and drops fragments it receives (MF set or a nonzero offset)
+ * rather than putting them back together.
+ *
+ * An address is an i32 holding its four bytes in the order they are
+ * written: 10.0.0.2 is 0x0A000002 (`address(10, 0, 0, 2)`).
+ */
+namespace ipv4;
+
+import { Bytes } from "endian.mln";
+import checksum from "checksum.mln";
+import { Result } from "@std/core/result.mln";
+
+/** Length of the header without options (IHL 5), the only one taken here. */
+export const i32 HEADER_LEN = 20;
+/** Protocol number of ICMP. */
+export const i32 PROTOCOL_ICMP = 1;
+/** Protocol number of UDP. */
+export const i32 PROTOCOL_UDP = 17;
+
+const i32 VERSION = 4;
+const i32 IHL = 5;                 // 5 words of 4 bytes: HEADER_LEN
+const i32 FLAG_DF = 0x4000;        // Don't Fragment
+const i32 FRAGMENT_BITS = 0x3FFF;  // MF and the Fragment Offset: zero in a whole packet
+const i32 DEFAULT_TTL = 64;        // Time to Live of what this host sends, as Linux sets it
+
+i32 g_identification = 0;
+
+/**
+ * The IPv4 address a.b.c.d, so `address(10, 0, 0, 2)` is 10.0.0.2.
+ * @param a First byte.
+ * @param b Second byte.
+ * @param c Third byte.
+ * @param d Fourth byte.
+ * @return The address as an i32; only the low 8 bits of each argument count.
+ */
+export i32 address(i32 a, i32 b, i32 c, i32 d) {
+    return ((a & 0xFF) << 24) | ((b & 0xFF) << 16) | ((c & 0xFF) << 8) | (d & 0xFF);
+}
+
+/**
+ * The Identification for the next packet this host sends: a counter that
+ * goes up by one each call and wraps at 16 bits. It is not locked: a caller
+ * that sends from more than one thread holds interrupts around the call, as
+ * it does around the rest of its send path.
+ * @return 0..0xFFFF.
+ */
+export i32 next_identification() {
+    g_identification = (g_identification + 1) & 0xFFFF;
+    return g_identification;
+}
+
+/**
+ * A received IPv4 packet, taken apart.
+ * @property total_length Bytes 2..3, Total Length: header and data.
+ * @property identification Bytes 4..5, Identification.
+ * @property ttl Byte 8, Time to Live (`ping` shows it).
+ * @property protocol Byte 9, Protocol: PROTOCOL_ICMP, PROTOCOL_UDP or
+ *           another number the receive path drops.
+ * @property source Bytes 12..15, Source Address.
+ * @property destination Bytes 16..19, Destination Address.
+ * @property payload The data: byte 20 up to Total Length. Padding that
+ *           followed the packet in its frame is not part of it.
+ */
+export struct Ipv4Packet {
+    i32 total_length;
+    i32 identification;
+    i32 ttl;
+    i32 protocol;
+    i32 source;
+    i32 destination;
+    Bytes payload;
+};
+
+/** Why an IPv4 packet was not accepted. */
+export enum Ipv4Error {
+    TooShort,          // fewer than HEADER_LEN bytes
+    BadVersion,        // Version is not 4
+    BadHeaderLength,   // IHL is not 5: options, or a header too short to be one
+    BadChecksum,       // the Header Checksum does not match the header
+    BadTotalLength,    // Total Length below HEADER_LEN, or more than the bytes received
+    Fragmented,        // a fragment: MF set or a nonzero Fragment Offset
+}
+
+/**
+ * Takes a received IPv4 packet apart and checks its header: Version 4,
+ * IHL 5, the Header Checksum, a Total Length within the bytes received and
+ * no fragment. The Time to Live is not checked: it matters to a router, and
+ * a host must not drop a packet for it (RFC 1122 3.2.1.7). The length is
+ * checked before any field is read. Whether the packet is for this host is
+ * the caller's to decide (`destination`).
+ * @param packet The Ethernet frame's payload.
+ * @return The packet's fields, or why it is dropped.
+ */
+export Result<Ipv4Packet, Ipv4Error> parse(Bytes packet) {
+    if (packet.len() < HEADER_LEN) { return Err(Ipv4Error::TooShort); }
+    i32 version_ihl = packet.byte(0);
+    if ((version_ihl >> 4) != VERSION) { return Err(Ipv4Error::BadVersion); }
+    if ((version_ihl & 0xF) != IHL) { return Err(Ipv4Error::BadHeaderLength); }
+    // Summed with its checksum in place, an intact header comes to 0.
+    if (checksum.compute(packet.slice(0, HEADER_LEN)) != 0) { return Err(Ipv4Error::BadChecksum); }
+    i32 total_length = packet.be16(2);
+    if (total_length < HEADER_LEN || total_length > packet.len()) {
+        return Err(Ipv4Error::BadTotalLength);
+    }
+    if ((packet.be16(6) & FRAGMENT_BITS) != 0) { return Err(Ipv4Error::Fragmented); }
+    Ipv4Packet parsed = Ipv4Packet {
+        total_length: total_length,
+        identification: packet.be16(4),
+        ttl: packet.byte(8),
+        protocol: packet.byte(9),
+        source: packet.be32(12),
+        destination: packet.be32(16),
+        payload: packet.slice(HEADER_LEN, total_length)
+    };
+    return Ok(parsed);
+}
+
+/**
+ * Writes the 20-byte header of a packet whose data (`payload_length` bytes)
+ * goes right after it, at `packet.from(HEADER_LEN)`: Version 4, IHL 5,
+ * Type of Service 0, DF set, Time to Live 64 and the Header Checksum.
+ * @param packet Where the packet goes: the frame buffer after the Ethernet
+ *               header. The whole packet must fit in it.
+ * @param source Source Address: this host.
+ * @param destination Destination Address.
+ * @param protocol Protocol of the data: PROTOCOL_ICMP or PROTOCOL_UDP.
+ * @param payload_length Length of the data in bytes.
+ * @param identification Identification, normally `next_identification()`.
+ * @return HEADER_LEN; or 0 when header and data would not fit in `packet`
+ *         or in Total Length's 16 bits, and then nothing is written.
+ */
+export i32 write_header(Bytes packet, i32 source, i32 destination, i32 protocol,
+                        i32 payload_length, i32 identification) {
+    // Compared by subtraction, so a huge payload_length cannot overflow the sum.
+    if (payload_length < 0 || payload_length > packet.len() - HEADER_LEN
+        || payload_length > 0xFFFF - HEADER_LEN) {
+        return 0;
+    }
+    i32 total_length = HEADER_LEN + payload_length;
+    packet.put_byte(0, (VERSION << 4) | IHL);
+    packet.put_byte(1, 0);
+    packet.put_be16(2, total_length);
+    packet.put_be16(4, identification);
+    packet.put_be16(6, FLAG_DF);
+    packet.put_byte(8, DEFAULT_TTL);
+    packet.put_byte(9, protocol);
+    packet.put_be16(10, 0);   // the checksum is computed with its own field at 0
+    packet.put_be32(12, source);
+    packet.put_be32(16, destination);
+    packet.put_be16(10, checksum.compute(packet.slice(0, HEADER_LEN)));
+    return HEADER_LEN;
+}

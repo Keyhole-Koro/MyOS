@@ -17,6 +17,7 @@ import { Pid } from "@contracts/process/control.contract.mln";
 import request_gateway from "@os/ipc/gateway.mln";
 import fs_syscall from "@os/fs/syscall.mln";
 import process_syscall from "@os/proc/syscall.mln";
+import net_syscall from "@os/net/syscall.mln";
 import console from "@os/proc/console.mln";
 import request_channel from "@os/ipc/channel.mln";
 import app_events from "@os/ipc/events.mln";
@@ -28,10 +29,10 @@ Text<128> g_log_line;
 /**
  * Dispatches an OS_CALL request to the corresponding boundary endpoint.
  *
- * Routes IPC requests, filesystem calls, process lifecycle calls, and debug
- * logging based on the service identifier. Each endpoint reads and writes
- * the caller's memory only through user_memory; a range it refuses makes the
- * kernel answer BadAddress, whatever this returns.
+ * Routes IPC requests, filesystem calls, process lifecycle calls, debug
+ * logging and network calls based on the service identifier. Each endpoint
+ * reads and writes the caller's memory only through user_memory; a range it
+ * refuses makes the kernel answer BadAddress, whatever this returns.
  *
  * @param pid Process ID of the caller.
  * @param service Service code identifying the requested operation (OsService enum).
@@ -68,6 +69,10 @@ Result<i32, OsServiceError> handle(Pid pid, i32 service, UserAddress args) {
         debug.println(g_log_line.as_str());
         return Ok(0);
     }
+    if (service >= OsService::NET_INFO && service <= OsService::NET_UDP_CLOSE) {
+        net_syscall.handle(pid, service, args)?;
+        return Ok(0);
+    }
     return Err(OsServiceError::UnknownService(service));
 }
 
@@ -85,6 +90,7 @@ void release_process(Pid pid) {
     app.process_gone(pid);
     request_gateway.process_gone(pid);
     fs_syscall.process_gone(pid);
+    net_syscall.process_gone(pid);
 }
 
 /**

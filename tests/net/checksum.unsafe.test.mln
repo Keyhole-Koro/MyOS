@@ -1,0 +1,82 @@
+namespace test_net_checksum;
+
+import assert from "@std/testing/assert.mln";
+import { assert_eq } from "@std/testing/assert.mln";
+import endian from "@os/net/endian.mln";
+import { Bytes } from "@os/net/endian.mln";
+import checksum from "@os/net/checksum.mln";
+import ipv4 from "@os/net/ipv4.mln";
+import net_frames from "frames.mln";
+
+// RFC 1071 section 3's numerical example: eight bytes whose ones'-complement
+// sum is ddf2.
+u8 g_rfc1071[8] = { 0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7 };
+
+// The IPv4 header that is the usual worked example of its checksum
+// (192.168.0.1 to 192.168.0.199, UDP, Total Length 0x73): the checksum
+// field, bytes 10 and 11, holds b861.
+u8 g_header[20] = {
+    0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11,
+    0xb8, 0x61, 0xc0, 0xa8, 0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7
+};
+
+u8 g_odd[3] = { 0x01, 0x02, 0x03 };
+
+u8 g_ones[64];
+
+/*@Test "RFC 1071's example sums to ddf2" { step: 20000000; }*/
+void rfc_1071s_example_sums_to_ddf2() {
+    Bytes data = endian.view((i32)&g_rfc1071[0], g_rfc1071.length);
+    assert_eq<i32>(checksum.add(0, data), 0xDDF2, "0001 + f203 + f4f5 + f6f7 = 2ddf0, and the carry 2 comes back in");
+    assert_eq<i32>(checksum.compute(data), 0x220D, "the checksum is the sum with its bits flipped");
+    assert_eq<i32>(checksum.finish(0xDDF2), 0x220D, "finish flips the bits");
+    // The sum is the same whichever way the bytes are split, at an even offset.
+    i32 halves = checksum.add(checksum.add(0, data.slice(0, 4)), data.from(4));
+    assert_eq<i32>(halves, 0xDDF2, "a sum carries from one range to the next");
+}
+
+/*@Test "an IPv4 header's checksum checks out" { step: 20000000; }*/
+void an_ipv4_headers_checksum_checks_out() {
+    Bytes header = endian.view((i32)&g_header[0], g_header.length);
+    assert_eq<i32>(checksum.compute(header), 0, "an intact header with its checksum in place comes to 0");
+    header.put_be16(10, 0);
+    assert_eq<i32>(checksum.compute(header), 0xB861, "with the field at 0 it is the value to store there");
+    header.put_be16(10, 0xB861);
+    header.put_byte(15, 0x02);   // the source address becomes 192.168.0.2
+    assert.assert_true(checksum.compute(header) != 0, "one changed bit no longer checks out");
+}
+
+/*@Test "an odd last byte is the high byte of a word" { step: 20000000; }*/
+void an_odd_last_byte_is_the_high_byte_of_a_word() {
+    Bytes data = endian.view((i32)&g_odd[0], g_odd.length);
+    assert_eq<i32>(checksum.add(0, data), 0x0402, "01 02 03 is 0102 + 0300");
+    assert_eq<i32>(checksum.compute(data), 0xFBFD, "and its checksum ~0402");
+    assert_eq<i32>(checksum.compute(data.slice(0, 0)), 0xFFFF, "nothing sums to 0, whose checksum is ffff");
+}
+
+/*@Test "carries are folded back however many there are" { step: 20000000; }*/
+void carries_are_folded_back_however_many_there_are() {
+    Bytes ones = endian.view((i32)&g_ones[0], g_ones.length);
+    ones.fill(0, ones.len(), 0xFF);
+    // 32 words of ffff: in ones'-complement ffff is a zero, so the sum stays ffff.
+    assert_eq<i32>(checksum.add(0, ones), 0xFFFF, "ffff + ffff + ... is ffff");
+    assert_eq<i32>(checksum.finish(0xFFFF), 0, "whose checksum is 0");
+    assert_eq<i32>(checksum.finish(0x1FFFE), 0, "finish folds a carry the caller left in");
+    assert_eq<i32>(checksum.add(0x2DDF0, ones.slice(0, 0)), 0xDDF2, "and so does add");
+    assert_eq<i32>(checksum.finish(0xFFFFFFFF), 0, "even out of the top bit of an i32");
+}
+
+/*@Test "UDP's pseudo-header is summed ahead of the datagram" { step: 20000000; }*/
+void udps_pseudo_header_is_summed_ahead_of_the_datagram() {
+    // The datagram in the Linux host's "hello" frame: bytes 34..47.
+    Bytes datagram = net_frames.udp_hello().slice(34, 48);
+    i32 sum = checksum.pseudo_header(net_frames.linux_ip(), net_frames.a_ip(), ipv4.PROTOCOL_UDP, datagram.len());
+    assert_eq<i32>(checksum.finish(checksum.add(sum, datagram)), 0, "the datagram checks out with its pseudo-header");
+    // 10.0.0.2 + 10.0.0.1 + 17 + 14, word by word: 0a00 + 0002 + 0a00 + 0001 + 0011 + 000e.
+    assert_eq<i32>(sum, 0x1422, "the pseudo-header's own sum");
+    i32 wrong = checksum.pseudo_header(net_frames.linux_ip(), ipv4.address(10, 0, 0, 3), ipv4.PROTOCOL_UDP, datagram.len());
+    assert.assert_true(checksum.finish(checksum.add(wrong, datagram)) != 0, "and fails for another destination");
+    // An address with its top bit set must not bring sign bits into the sum.
+    i32 high = checksum.pseudo_header(ipv4.address(192, 168, 0, 1), 0, 0, 0);
+    assert_eq<i32>(high, 0xC0A9, "c0a8 + 0001");
+}

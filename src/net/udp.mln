@@ -1,0 +1,125 @@
+/**
+ * UDP, the User Datagram Protocol (RFC 768): ports on top of IPv4, so a
+ * datagram reaches one program on a host rather than the host as a whole.
+ *
+ * A UDP datagram is the data of an IPv4 packet with Protocol 17:
+ *
+ *   offset  size  field
+ *        0     2  Source Port: where a reply should go
+ *        2     2  Destination Port: which program gets the datagram
+ *        4     2  Length: header and data, in bytes (at least 8)
+ *        6     2  Checksum (RFC 1071) over a pseudo-header, the header and
+ *                 the data; 0 means the sender computed none
+ *        8     -  data
+ *
+ * The checksum also covers a pseudo-header that is never sent: the IPv4
+ * source and destination addresses, the protocol number (17) and the UDP
+ * Length (see `checksum.pseudo_header`). A datagram that reaches the wrong
+ * address fails the check as surely as a damaged one. A sender whose
+ * checksum works out as 0 sends 0xFFFF instead, which ones'-complement
+ * arithmetic counts as the same number, because 0 in the field means "none".
+ */
+namespace udp;
+
+import { Bytes } from "endian.mln";
+import checksum from "checksum.mln";
+import ipv4 from "ipv4.mln";
+import { Result } from "@std/core/result.mln";
+
+/** Length of the header, before the data. */
+export const i32 HEADER_LEN = 8;
+
+/**
+ * A received UDP datagram, taken apart.
+ * @property source_port Bytes 0..1, Source Port.
+ * @property destination_port Bytes 2..3, Destination Port.
+ * @property length Bytes 4..5, Length: header and data.
+ * @property data Byte 8 up to Length.
+ */
+export struct UdpDatagram {
+    i32 source_port;
+    i32 destination_port;
+    i32 length;
+    Bytes data;
+};
+
+/** Why a UDP datagram was not accepted. */
+export enum UdpError {
+    TooShort,      // fewer than HEADER_LEN bytes
+    BadLength,     // Length below HEADER_LEN, or more than the bytes received
+    BadChecksum,   // a nonzero Checksum that does not match
+}
+
+/**
+ * The checksum over a datagram's pseudo-header and its first `length` bytes.
+ * @param datagram The datagram.
+ * @param source_ip IPv4 source address.
+ * @param destination_ip IPv4 destination address.
+ * @param length The datagram's Length.
+ * @return 0 when the datagram is intact and carries its checksum; while its
+ *         Checksum field is 0, the value to store there.
+ */
+i32 datagram_checksum(Bytes datagram, i32 source_ip, i32 destination_ip, i32 length) {
+    i32 sum = checksum.pseudo_header(source_ip, destination_ip, ipv4.PROTOCOL_UDP, length);
+    sum = checksum.add(sum, datagram.slice(0, length));
+    return checksum.finish(sum);
+}
+
+/**
+ * Takes a received UDP datagram apart, after checking its Length against the
+ * bytes received and, when it carries one, its checksum. Whether a program
+ * has the destination port is the caller's to decide.
+ * @param datagram The IPv4 packet's payload, cut to its Total Length.
+ * @param source_ip The IPv4 packet's Source Address (for the pseudo-header).
+ * @param destination_ip The IPv4 packet's Destination Address (for the
+ *                       pseudo-header).
+ * @return The datagram's fields, or why it is dropped.
+ */
+export Result<UdpDatagram, UdpError> parse(Bytes datagram, i32 source_ip, i32 destination_ip) {
+    if (datagram.len() < HEADER_LEN) { return Err(UdpError::TooShort); }
+    i32 length = datagram.be16(4);
+    if (length < HEADER_LEN || length > datagram.len()) { return Err(UdpError::BadLength); }
+    if (datagram.be16(6) != 0
+        && datagram_checksum(datagram, source_ip, destination_ip, length) != 0) {
+        return Err(UdpError::BadChecksum);
+    }
+    UdpDatagram parsed = UdpDatagram {
+        source_port: datagram.be16(0),
+        destination_port: datagram.be16(2),
+        length: length,
+        data: datagram.slice(HEADER_LEN, length)
+    };
+    return Ok(parsed);
+}
+
+/**
+ * Writes a UDP datagram: copies `data` in after the header, then fills in
+ * the header and the checksum.
+ * @param datagram Where the datagram goes: the frame buffer after the IPv4
+ *                 header.
+ * @param source_ip This host's IPv4 address (for the pseudo-header).
+ * @param destination_ip The receiver's IPv4 address (for the pseudo-header).
+ * @param source_port Source Port.
+ * @param destination_port Destination Port.
+ * @param data The data, copied byte for byte. It may already be in place at
+ *             `datagram.from(HEADER_LEN)`.
+ * @return The datagram's length, HEADER_LEN + `data.len()`; or 0 when it
+ *         would not fit in `datagram` or in Length's 16 bits, and then
+ *         nothing is written.
+ */
+export i32 write(Bytes datagram, i32 source_ip, i32 destination_ip,
+                 i32 source_port, i32 destination_port, Bytes data) {
+    if (data.len() > datagram.len() - HEADER_LEN || data.len() > 0xFFFF - HEADER_LEN) { return 0; }
+    i32 length = HEADER_LEN + data.len();
+    // The data first: if it overlaps where the header goes, it is read
+    // before the header is written over it.
+    datagram.put_bytes(HEADER_LEN, data);
+    datagram.put_be16(0, source_port);
+    datagram.put_be16(2, destination_port);
+    datagram.put_be16(4, length);
+    datagram.put_be16(6, 0);   // the checksum is computed with its own field at 0
+    i32 field = datagram_checksum(datagram, source_ip, destination_ip, length);
+    if (field == 0) { field = 0xFFFF; }
+    datagram.put_be16(6, field);
+    return length;
+}

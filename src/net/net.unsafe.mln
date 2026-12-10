@@ -1,0 +1,1129 @@
+/**
+ * MyOS's network stack: the machine's one interface, eth0, on the MyNet card.
+ *
+ * The protocol files next to this one (ethernet, arp, ipv4, icmp, udp) take
+ * frames apart and build them, and touch nothing else. This file is what
+ * keeps state between frames: the address, the ARP cache and the packets
+ * waiting for it, the outstanding pings, the UDP ports and their queues, and
+ * the counters `ip` shows.
+ *
+ * The address. There is no DHCP: the machine calls itself 10.0.0.N/24, where
+ * N is the last byte of its card's MAC address, so 02:00:00:00:00:01 is
+ * 10.0.0.1 and 02:00:00:00:00:02 is 10.0.0.2 (what `make run-net` uses).
+ * Everything this stack sends goes to a host on 10.0.0.0/24; there is no
+ * router.
+ *
+ * Who runs it. The card's interrupt handler (the kernel's net_device) copies
+ * the frames the card received into a ring, as many as it has room for, and
+ * raises KernelSignal::NET; the rest wait in the card, and each slot the
+ * thread frees takes the next of them. This file's thread (run) wakes for
+ * it, takes the frames from the ring and answers what needs an answer: ARP
+ * requests for its address, echo requests. It also keeps time: ARP requests
+ * are repeated every 250 ticks, three in all, before the packet waiting for
+ * the answer is given up as unreachable; a ping with no reply after 1000
+ * ticks has timed out; a UDP receive can have a deadline. It takes a few
+ * frames at a time and looks at its timers in between, so a peer that never
+ * stops sending cannot stop the clock.
+ * Processes reach the stack through the OS_CALL services in syscall.unsafe.mln,
+ * which call the exported functions below. A process waiting for an answer is
+ * told by ProcessSignal::NET when there is news.
+ *
+ * Locking. The OS_CALL services run inside the interrupt dispatcher with
+ * interrupts off, so each is atomic. The thread can be preempted, so it holds
+ * interrupts while it handles one frame or one pass over the timers, and every
+ * exported function holds them too: nothing here is ever seen half changed.
+ * That is simple, and loses nothing (the kernel catches up on the ticks it
+ * missed, and the input queues are deep), but every interrupt waits while a
+ * frame is handled: about 44,000 instructions for a ping's echo request,
+ * about half a million for one of 1514 bytes.
+ *
+ * On the emulator's --timeline, each frame the thread handles is a "net rx"
+ * span and each frame sent a "net tx" mark. A frame the card raised its
+ * interrupt for follows an "irq net"; one that waited in the card while the
+ * ring was full is moved in by the thread itself, and has none.
+ */
+namespace net;
+
+import debug from "@kernel/debug/debug.mln";
+import timeline from "@kernel/debug/timeline.mln";
+import irq from "@kernel/arch/irq.mln";
+import scheduler from "@kernel/kernel/scheduler.mln";
+import { KernelSignal } from "@kernel/kernel/thread.mln";
+import net_device from "@kernel/io/net.mln";
+import { NetDeviceCounters } from "@kernel/io/net.mln";
+import { Pid } from "@contracts/process/control.contract.mln";
+import { ProcessSignal } from "@contracts/myos/syscall.contract.mln";
+import myos_net_args from "@contracts/myos/net-args.contract.mln";
+import { NetError, NetInfo, NetCounters, PingReply, UdpReceived } from "@contracts/myos/net-args.contract.mln";
+import endian from "endian.mln";
+import { Bytes } from "endian.mln";
+import ethernet from "ethernet.mln";
+import { MacAddr, EthernetFrame, EthernetError } from "ethernet.mln";
+import arp from "arp.mln";
+import { ArpPacket, ArpOp, ArpError, ArpCache } from "arp.mln";
+import ipv4 from "ipv4.mln";
+import { Ipv4Packet, Ipv4Error } from "ipv4.mln";
+import icmp from "icmp.mln";
+import { IcmpEcho, IcmpError, EchoType } from "icmp.mln";
+import udp from "udp.mln";
+import { UdpDatagram, UdpError } from "udp.mln";
+import { Result } from "@std/core/result.mln";
+import { Option } from "@std/core/option.mln";
+import { Text } from "@std/text/text.mln";
+import str from "@std/text/str.mln";
+
+const i32 PREFIX_LENGTH = 24;          // 10.0.0.0/24
+const i32 NETWORK_MASK = 0xFFFFFF00;   // the bits of an address PREFIX_LENGTH names
+const i32 ARP_RETRY_TICKS = 250;       // between two requests for one address
+const i32 ARP_TRIES = 3;               // requests before its waiting packet is given up
+const i32 PING_TIMEOUT_TICKS = 1000;   // from NET_PING to TimedOut
+const i32 FIRST_EPHEMERAL_PORT = 49152;
+
+// --- the interface ------------------------------------------------------------
+
+bool g_up = false;
+MacAddr g_mac;
+i32 g_ip = 0;
+NetCounters g_counters;
+// Where frames are built to send. Only code holding interrupts uses them.
+u8 g_tx[1518];       // net_device.MAX_FRAME
+u8 g_arp_tx[60];     // an ARP frame, padded: ethernet.MIN_FRAME_LEN
+u8 g_ping_data[56];  // myos_net_args.PING_DATA_LEN: the data every echo request carries
+
+/** A view of the send buffer. */
+Bytes tx_frame() { return endian.view((i32)(&g_tx[0]), net_device.MAX_FRAME); }
+
+/**
+ * Whether `ip` is a host this machine can send to: on 10.0.0.0/24, neither
+ * the network's own address (.0) nor its broadcast (.255), and not this
+ * machine, which has no loopback.
+ * @param ip An IPv4 address.
+ */
+bool routable(i32 ip) {
+    i32 host = ip & 0xFF;
+    return (ip & NETWORK_MASK) == (g_ip & NETWORK_MASK) && host != 0 && host != 0xFF && ip != g_ip;
+}
+
+/**
+ * Whether a MAC address names one card: not broadcast, not a multicast group
+ * (the low bit of the first byte), not all zero.
+ * @param mac The address.
+ */
+bool unicast(MacAddr mac) {
+    if ((mac.octets[0] & 1) != 0) { return false; }
+    i32 i = 0;
+    while (i < 6) {
+        if (mac.octets[i] != 0) { return true; }
+        i++;
+    }
+    return false;
+}
+
+/**
+ * Whether `ip` can be one host's own address, as the source of a packet must
+ * be (RFC 1122 3.2.1.3): not 0.0.0.0, not this machine (it sends nothing to
+ * itself), not 10.0.0.0 or 10.0.0.255 (the network's own address and its
+ * broadcast), not loopback (127.0.0.0/8), not a multicast group or a
+ * reserved address (224.0.0.0 and up, 255.255.255.255 among them). A host
+ * on another network can be one.
+ * @param ip An IPv4 address.
+ */
+bool host_address(i32 ip) {
+    if (ip == 0 || ip == g_ip) { return false; }
+    i32 host = ip & 0xFF;
+    if ((ip & NETWORK_MASK) == (g_ip & NETWORK_MASK) && (host == 0 || host == 0xFF)) { return false; }
+    if ((ip & 0xFF000000) == 0x7F000000) { return false; }
+    // The first byte is 224 or more exactly when its top three bits are set.
+    return (ip & 0xE0000000) != 0xE0000000;
+}
+
+/**
+ * The kernel clock: 256 units a tick, since the scheduler started. It wraps,
+ * so only differences mean anything. Interrupts must be held.
+ */
+i32 clock_now() {
+    scheduler.charge_elapsed();
+    return scheduler.cpu_total();
+}
+
+/** Wakes the network thread to look at its deadlines again: one was added. */
+void wake_thread() { scheduler.notify_armed(KernelSignal::NET); }
+
+/**
+ * Tells a process its ping or its port has news.
+ * @param owner The process.
+ */
+void tell(Pid owner) { scheduler.notify_pid(owner, ProcessSignal::NET); }
+
+/**
+ * Sends a finished frame and counts it. Frames shorter than Ethernet's
+ * minimum are padded with zeros first.
+ * @param frame The buffer it is in; at least ethernet.MIN_FRAME_LEN bytes.
+ * @param length Bytes of the frame written.
+ * @return True when the card took it.
+ */
+bool transmit(Bytes frame, i32 length) {
+    i32 n = ethernet.pad(frame, length);
+    timeline.mark("net tx");
+    if (!net_device.send(frame.address, n)) { return false; }
+    g_counters.tx_frames++;
+    return true;
+}
+
+/**
+ * Sends an IPv4 frame and counts it under its protocol.
+ * @param frame The buffer it is in, Ethernet header written.
+ * @param length Bytes of the frame.
+ * @param protocol The IPv4 Protocol of what it carries.
+ */
+void transmit_ip(Bytes frame, i32 length, i32 protocol) {
+    if (!transmit(frame, length)) { return; }
+    if (protocol == ipv4.PROTOCOL_ICMP) { g_counters.icmp_out++; }
+    else if (protocol == ipv4.PROTOCOL_UDP) { g_counters.udp_out++; }
+}
+
+/**
+ * Broadcasts "who has `ip`? tell 10.0.0.N".
+ * @param ip The address whose MAC address is wanted.
+ */
+void send_arp_request(i32 ip) {
+    Bytes frame = endian.view((i32)(&g_arp_tx[0]), ethernet.MIN_FRAME_LEN);
+    i32 n = ethernet.write_header(frame, ethernet.broadcast(), g_mac, ethernet.TYPE_ARP);
+    n = n + arp.write_request(frame.from(n), g_mac, g_ip, ip);
+    if (transmit(frame, n)) { g_counters.arp_out++; }
+}
+
+// --- pings ---------------------------------------------------------------------
+
+/**
+ * What became of a ping.
+ * @property Waiting Sent, or waiting for the destination's MAC address; no reply yet.
+ * @property Replied Its echo reply came.
+ * @property TimedOut No reply in PING_TIMEOUT_TICKS.
+ * @property Unreachable Nobody answered the ARP requests for its destination.
+ */
+enum PingState {
+    Waiting,
+    Replied,
+    TimedOut,
+    Unreachable,
+}
+
+/**
+ * One outstanding ping: an echo request a process sent and has not collected
+ * the answer to.
+ * @property used Whether the slot holds one.
+ * @property owner The process; the low 16 bits of its pid are the request's Identifier.
+ * @property sequence The request's Sequence Number.
+ * @property destination Where it went.
+ * @property sent_clock The kernel clock when it was asked for.
+ * @property deadline The tick it times out at.
+ * @property state What became of it.
+ * @property reply The reply, once state is Replied.
+ */
+struct Ping {
+    bool used;
+    Pid owner;
+    i32 sequence;
+    i32 destination;
+    i32 sent_clock;
+    i32 deadline;
+    PingState state;
+    PingReply reply;
+};
+
+Ping g_pings[8];
+
+/**
+ * The slot of a process's ping.
+ * @return Its index, or -1.
+ */
+i32 find_ping(Pid owner, i32 sequence) {
+    i32 i = 0;
+    while (i < g_pings.length) {
+        if (g_pings[i].used && g_pings[i].owner == owner && g_pings[i].sequence == sequence) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+/**
+ * Settles a ping and tells its owner.
+ * @param slot The ping's index.
+ * @param state Replied, TimedOut or Unreachable.
+ */
+void settle_ping(i32 slot, PingState state) {
+    g_pings[slot].state = state;
+    tell(g_pings[slot].owner);
+}
+
+// --- packets waiting for a MAC address -----------------------------------------
+
+/**
+ * A packet waiting for its destination's MAC address, and the ARP requests
+ * sent for it. One per destination: a newer packet to the same address takes
+ * the older one's place (it is lost, as a full queue loses it on Linux).
+ * @property used Whether the slot holds one.
+ * @property ip The destination.
+ * @property tries ARP requests sent so far.
+ * @property next_tick When the next request goes out, or the packet is given
+ *           up once ARP_TRIES have gone unanswered.
+ * @property length Bytes of its frame, Ethernet header included (written once
+ *           the address is known).
+ * @property protocol Its IPv4 Protocol, to count it when it is sent.
+ * @property ping The ping it is, or -1.
+ */
+struct ArpWait {
+    bool used;
+    i32 ip;
+    i32 tries;
+    i32 next_tick;
+    i32 length;
+    i32 protocol;
+    i32 ping;
+};
+
+ArpWait g_waits[4];
+u8 g_wait_frames[6072];   // 4 * net_device.MAX_FRAME: the frame of each waiting packet
+ArpCache g_arp;
+
+/** The frame buffer of a waiting packet. */
+Bytes wait_frame(i32 slot) {
+    return endian.view((i32)(&g_wait_frames[0]) + slot * net_device.MAX_FRAME, net_device.MAX_FRAME);
+}
+
+/** No waiting packet is a ping's any more: the ping was collected or its owner ended. */
+void detach_ping(i32 slot) {
+    i32 i = 0;
+    while (i < g_waits.length) {
+        if (g_waits[i].used && g_waits[i].ping == slot) { g_waits[i].ping = -1; }
+        i++;
+    }
+}
+
+/**
+ * Frees a ping's slot.
+ * @param slot Its index.
+ */
+void forget_ping(i32 slot) {
+    detach_ping(slot);
+    Ping gone = Ping {};
+    g_pings[slot] = gone;
+}
+
+/**
+ * Sends what waits for an address that is now known.
+ * @param ip The address.
+ * @param mac Its MAC address.
+ */
+void release_waiting(i32 ip, MacAddr mac) {
+    i32 i = 0;
+    while (i < g_waits.length) {
+        if (g_waits[i].used && g_waits[i].ip == ip) {
+            Bytes frame = wait_frame(i);
+            ethernet.write_header(frame, mac, g_mac, ethernet.TYPE_IPV4);
+            transmit_ip(frame, g_waits[i].length, g_waits[i].protocol);
+            ArpWait done = ArpWait {};
+            g_waits[i] = done;
+        }
+        i++;
+    }
+}
+
+/**
+ * Sends the IPv4 packet built in the send buffer: at once when its
+ * destination's MAC address is known, or else after asking for it.
+ * @param destination Where it goes; routable.
+ * @param ip_length Bytes of the packet, from the IPv4 header on (it starts
+ *                  after the 14-byte Ethernet header, which this writes).
+ * @param protocol Its IPv4 Protocol.
+ * @param ping The ping it is, or -1.
+ * @return Ok when it went or waits; Err(NoSlot) when other addresses hold
+ *         every waiting slot.
+ */
+Result<_, NetError> send_ip(i32 destination, i32 ip_length, i32 protocol, i32 ping) {
+    i32 length = ethernet.HEADER_LEN + ip_length;
+    Option<MacAddr> cached = g_arp.lookup(destination);
+    case cached of {
+        Some(found) -> ({
+            MacAddr to = found;
+            Bytes frame = tx_frame();
+            ethernet.write_header(frame, to, g_mac, ethernet.TYPE_IPV4);
+            transmit_ip(frame, length, protocol);
+            return Ok(_);
+        });
+        None -> _;
+    };
+    // The address is being asked for already: this packet takes the waiting
+    // one's place, and the requests go on as they were.
+    i32 slot = -1;
+    i32 free = -1;
+    i32 i = 0;
+    while (i < g_waits.length) {
+        if (g_waits[i].used && g_waits[i].ip == destination) { slot = i; }
+        if (!g_waits[i].used && free < 0) { free = i; }
+        i++;
+    }
+    bool asking = slot >= 0;
+    if (!asking) {
+        if (free < 0) { return Err(NetError::NoSlot); }
+        slot = free;
+    }
+    wait_frame(slot).put_bytes(0, tx_frame().slice(0, length));
+    ArpWait waiting = g_waits[slot];
+    if (!asking) {
+        waiting = ArpWait {
+            used: true, ip: destination, tries: 1, next_tick: scheduler.ticks() + ARP_RETRY_TICKS,
+            length: 0, protocol: 0, ping: -1
+        };
+        send_arp_request(destination);
+        wake_thread();
+    }
+    waiting.length = length;
+    waiting.protocol = protocol;
+    waiting.ping = ping;
+    g_waits[slot] = waiting;
+    return Ok(_);
+}
+
+/**
+ * Remembers an address learned from ARP and sends what waited for it.
+ * @param ip The IPv4 address.
+ * @param mac Its MAC address.
+ */
+void learn(i32 ip, MacAddr mac) {
+    g_arp.insert(ip, mac, scheduler.ticks());
+    release_waiting(ip, mac);
+}
+
+// --- UDP ports -------------------------------------------------------------------
+
+const i32 QUEUE_DEPTH = 4;   // datagrams a port holds
+
+/**
+ * A UDP port a process holds, and the datagrams it received.
+ * @property used Whether the slot holds one.
+ * @property port Its number.
+ * @property owner The process.
+ * @property head Index of the oldest queued datagram, 0 to QUEUE_DEPTH - 1.
+ * @property count Datagrams queued.
+ * @property waiting A receive with a deadline is waiting.
+ * @property deadline The tick it gives up at.
+ * @property expired The deadline passed: the next receive answers TimedOut.
+ */
+struct UdpPort {
+    bool used;
+    i32 port;
+    Pid owner;
+    i32 head;
+    i32 count;
+    bool waiting;
+    i32 deadline;
+    bool expired;
+};
+
+UdpPort g_ports[8];
+// The queues: entry port * QUEUE_DEPTH + i, its data at that index times UDP_DATA_MAX.
+UdpReceived g_queued[32];       // 8 * QUEUE_DEPTH
+u8 g_queued_data[16384];        // 8 * QUEUE_DEPTH * myos_net_args.UDP_DATA_MAX
+i32 g_next_ephemeral = 49152;   // FIRST_EPHEMERAL_PORT
+
+/** The data of a queue entry. */
+Bytes queued_data(i32 entry) {
+    return endian.view((i32)(&g_queued_data[0]) + entry * myos_net_args.UDP_DATA_MAX, myos_net_args.UDP_DATA_MAX);
+}
+
+/**
+ * The slot of a bound port.
+ * @return Its index, or -1 when nobody holds it.
+ */
+i32 find_port(i32 port) {
+    i32 i = 0;
+    while (i < g_ports.length) {
+        if (g_ports[i].used && g_ports[i].port == port) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+/**
+ * The slot of a port the process holds.
+ * @return Its index, or -1 when the process does not hold it.
+ */
+i32 own_port(Pid owner, i32 port) {
+    i32 slot = find_port(port);
+    if (slot < 0 || g_ports[slot].owner != owner) { return -1; }
+    return slot;
+}
+
+// --- receiving -------------------------------------------------------------------
+
+/**
+ * Handles an ARP packet (RFC 826): answers a request for this machine's
+ * address, and learns the sender of a request or a reply meant for it. A
+ * packet meant for another address only brings up to date what the cache
+ * already holds for its sender, so a host that announces a new MAC address
+ * (a gratuitous ARP) is sent to there from then on.
+ * @param payload The frame's payload.
+ */
+void receive_arp(Bytes payload) {
+    ArpPacket packet = case arp.parse(payload) of {
+        Ok(value) -> value;
+        Err(ArpError::TooShort) -> ({ g_counters.short_frames++; return; });
+        Err(_) -> ({ g_counters.unsupported++; return; });
+    };
+    MacAddr sender = packet.sha;
+    // An answer goes to the sender's MAC address, and so does what this
+    // machine sends its IPv4 address later: it has to name one other card.
+    bool other_card = unicast(sender) && sender != g_mac;
+    if (packet.tpa != g_ip) {
+        // RFC 826's merge: an address the cache holds gets the new MAC
+        // address; one it does not is not added.
+        if (other_card && packet.spa != 0 && g_arp.lookup(packet.spa).is_some()) {
+            g_arp.insert(packet.spa, sender, scheduler.ticks());
+        }
+        g_counters.not_for_us++;
+        return;
+    }
+    // A probe asks from 0.0.0.0 (RFC 5227): it is answered, and teaches
+    // nothing. Any other sender address must be one host's.
+    if (!other_card || (packet.spa != 0 && !host_address(packet.spa))) {
+        g_counters.unsupported++;
+        return;
+    }
+    // Only an address this machine could send to is worth a place in the
+    // cache: a host on another network is answered, not remembered.
+    if (routable(packet.spa)) { learn(packet.spa, sender); }
+    g_counters.arp_in++;
+    if (packet.op != ArpOp::Request) { return; }
+    Bytes frame = endian.view((i32)(&g_arp_tx[0]), ethernet.MIN_FRAME_LEN);
+    i32 n = ethernet.write_header(frame, sender, g_mac, ethernet.TYPE_ARP);
+    n = n + arp.write_reply(frame.from(n), g_mac, g_ip, packet);
+    if (transmit(frame, n)) { g_counters.arp_out++; }
+}
+
+/**
+ * Answers an echo request with an echo reply carrying the same Identifier,
+ * Sequence Number and data, to the MAC address it came from.
+ * @param link The frame it came in.
+ * @param packet Its IPv4 packet.
+ * @param echo The request.
+ */
+void answer_echo(EthernetFrame link, Ipv4Packet packet, IcmpEcho echo) {
+    MacAddr to = link.source;
+    if (!unicast(to)) {
+        g_counters.unsupported++;
+        return;
+    }
+    Bytes frame = tx_frame();
+    i32 n = ethernet.write_header(frame, to, g_mac, ethernet.TYPE_IPV4);
+    i32 message_length = icmp.HEADER_LEN + echo.data.len();
+    i32 header = ipv4.write_header(frame.from(n), g_ip, packet.source, ipv4.PROTOCOL_ICMP,
+                                   message_length, ipv4.next_identification());
+    if (header == 0) {
+        g_counters.unsupported++;
+        return;
+    }
+    n = n + header;
+    n = n + icmp.write_echo(frame.from(n), EchoType::Reply, echo.identifier, echo.sequence_number, echo.data);
+    g_counters.icmp_in++;
+    transmit_ip(frame, n, ipv4.PROTOCOL_ICMP);
+}
+
+/**
+ * Matches an echo reply to the ping waiting for it.
+ * @param packet Its IPv4 packet.
+ * @param echo The reply.
+ */
+void receive_echo_reply(Ipv4Packet packet, IcmpEcho echo) {
+    i32 i = 0;
+    while (i < g_pings.length) {
+        if (g_pings[i].used && g_pings[i].state == PingState::Waiting
+            && ((i32)g_pings[i].owner & 0xFFFF) == echo.identifier
+            && g_pings[i].sequence == echo.sequence_number
+            && g_pings[i].destination == packet.source) {
+            g_pings[i].reply = PingReply {
+                rtt: clock_now() - g_pings[i].sent_clock,
+                ttl: packet.ttl,
+                bytes: packet.payload.len()
+            };
+            settle_ping(i, PingState::Replied);
+            g_counters.icmp_in++;
+            return;
+        }
+        i++;
+    }
+    g_counters.not_for_us++;
+}
+
+/**
+ * Handles an ICMP message: answers echo requests, matches echo replies.
+ * @param link The frame it came in.
+ * @param packet Its IPv4 packet.
+ */
+void receive_icmp(EthernetFrame link, Ipv4Packet packet) {
+    IcmpEcho echo = case icmp.parse_echo(packet.payload) of {
+        Ok(value) -> value;
+        Err(IcmpError::TooShort) -> ({ g_counters.short_frames++; return; });
+        Err(IcmpError::BadChecksum) -> ({ g_counters.bad_checksum++; return; });
+        Err(IcmpError::NotEcho) -> ({ g_counters.unsupported++; return; });
+    };
+    if (echo.type == EchoType::Request) {
+        answer_echo(link, packet, echo);
+    } else {
+        receive_echo_reply(packet, echo);
+    }
+}
+
+/**
+ * Queues a datagram on the port it is for, and tells the port's owner.
+ * @param packet Its IPv4 packet.
+ */
+void receive_udp(Ipv4Packet packet) {
+    UdpDatagram datagram = case udp.parse(packet.payload, packet.source, packet.destination) of {
+        Ok(value) -> value;
+        Err(UdpError::BadChecksum) -> ({ g_counters.bad_checksum++; return; });
+        Err(_) -> ({ g_counters.short_frames++; return; });
+    };
+    i32 slot = find_port(datagram.destination_port);
+    if (slot < 0) {
+        g_counters.no_port++;
+        return;
+    }
+    borrow UdpPort port = &g_ports[slot];
+    if (port.count >= QUEUE_DEPTH || datagram.data.len() > myos_net_args.UDP_DATA_MAX) {
+        g_counters.queue_full++;
+        return;
+    }
+    i32 entry = slot * QUEUE_DEPTH + (port.head + port.count) % QUEUE_DEPTH;
+    g_queued[entry] = UdpReceived {
+        source: packet.source,
+        source_port: datagram.source_port,
+        length: datagram.data.len()
+    };
+    queued_data(entry).put_bytes(0, datagram.data);
+    port.count++;
+    g_counters.udp_in++;
+    tell(port.owner);
+}
+
+/**
+ * Handles an IPv4 packet for this machine: ICMP and UDP are taken.
+ * @param link The frame it came in.
+ */
+void receive_ipv4(EthernetFrame link) {
+    Ipv4Packet packet = case ipv4.parse(link.payload) of {
+        Ok(value) -> value;
+        Err(Ipv4Error::TooShort) -> ({ g_counters.short_frames++; return; });
+        Err(Ipv4Error::BadTotalLength) -> ({ g_counters.short_frames++; return; });
+        Err(Ipv4Error::BadChecksum) -> ({ g_counters.bad_checksum++; return; });
+        Err(_) -> ({ g_counters.unsupported++; return; });
+    };
+    if (packet.destination != g_ip) {
+        g_counters.not_for_us++;
+        return;
+    }
+    // A source no one host can have (a broadcast, a multicast group,
+    // loopback, this machine) is dropped without a word (RFC 1122 3.2.1.3).
+    if (!host_address(packet.source)) {
+        g_counters.unsupported++;
+        return;
+    }
+    if (packet.protocol == ipv4.PROTOCOL_ICMP) {
+        receive_icmp(link, packet);
+    } else if (packet.protocol == ipv4.PROTOCOL_UDP) {
+        receive_udp(packet);
+    } else {
+        g_counters.unsupported++;
+    }
+}
+
+/**
+ * Handles one received frame: it is answered, delivered, or counted as
+ * dropped for one reason. Interrupts must be held; anything it sends is sent
+ * before it returns, while the frame is still in its ring slot.
+ * @param frame The frame, from the destination address on.
+ */
+void receive(Bytes frame) {
+    g_counters.rx_frames++;
+    EthernetFrame link = case ethernet.parse(frame) of {
+        Ok(value) -> value;
+        Err(EthernetError::TooShort) -> ({ g_counters.short_frames++; return; });
+        Err(EthernetError::UnknownType) -> ({ g_counters.unsupported++; return; });
+    };
+    MacAddr to = link.destination;
+    if (to != g_mac && !to.is_broadcast()) {
+        g_counters.not_for_us++;
+        return;
+    }
+    // A frame from this card's own address is not another host talking to
+    // it, and an answer would go back to the card itself.
+    if (link.source == g_mac) {
+        g_counters.not_for_us++;
+        return;
+    }
+    if (link.ethertype == ethernet.TYPE_ARP) {
+        receive_arp(link.payload);
+    } else {
+        receive_ipv4(link);
+    }
+}
+
+// Frames the thread handles between two looks at its timers. Each slot it
+// frees takes the next frame waiting in the card, so under a flood the ring
+// is never empty: a pass that went on until it was would never end, and the
+// ARP retries, ping timeouts and receive deadlines would wait for the flood.
+const i32 FRAMES_PER_PASS = 4;
+
+/** Handles the oldest frames waiting in the kernel's ring: FRAMES_PER_PASS at most. */
+void receive_some() {
+    i32 handled = 0;
+    while (net_device.pending() > 0 && handled < FRAMES_PER_PASS) {
+        bool was_enabled = irq.save_disable();
+        defer irq.restore(was_enabled);
+        timeline.begin("net rx");
+        receive(endian.view(net_device.frame_addr(), net_device.frame_len()));
+        timeline.end("net rx");
+        net_device.pop();
+        handled++;
+    }
+}
+
+// --- timers ----------------------------------------------------------------------
+
+/**
+ * The sooner of two deadlines.
+ * @param due The soonest so far, or 0 for none.
+ * @param tick Another one.
+ * @return The sooner, never 0: a deadline that falls on tick 0 (the count
+ *         wraps) is kept as tick 1, one tick late, since 0 means none.
+ */
+i32 sooner(i32 due, i32 tick) {
+    if (tick == 0) { tick = 1; }
+    if (due == 0 || tick - due < 0) { return tick; }
+    return due;
+}
+
+/**
+ * Does what has fallen due: repeats ARP requests and gives up the packets
+ * whose requests went unanswered, times out pings, ends receive deadlines.
+ * @return The next tick something falls due at, or 0 when nothing waits.
+ */
+i32 run_timers() {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    i32 now = scheduler.ticks();
+    i32 due = 0;
+    i32 i = 0;
+    while (i < g_waits.length) {
+        if (g_waits[i].used && now - g_waits[i].next_tick >= 0) {
+            if (g_waits[i].tries >= ARP_TRIES) {
+                i32 ping = g_waits[i].ping;
+                if (ping >= 0) { settle_ping(ping, PingState::Unreachable); }
+                ArpWait done = ArpWait {};
+                g_waits[i] = done;
+            } else {
+                send_arp_request(g_waits[i].ip);
+                g_waits[i].tries++;
+                g_waits[i].next_tick = now + ARP_RETRY_TICKS;
+            }
+        }
+        if (g_waits[i].used) { due = sooner(due, g_waits[i].next_tick); }
+        i++;
+    }
+    i = 0;
+    while (i < g_pings.length) {
+        if (g_pings[i].used && g_pings[i].state == PingState::Waiting) {
+            if (now - g_pings[i].deadline >= 0) { settle_ping(i, PingState::TimedOut); }
+            else { due = sooner(due, g_pings[i].deadline); }
+        }
+        i++;
+    }
+    i = 0;
+    while (i < g_ports.length) {
+        if (g_ports[i].used && g_ports[i].waiting) {
+            if (now - g_ports[i].deadline >= 0) {
+                g_ports[i].waiting = false;
+                g_ports[i].expired = true;
+                tell(g_ports[i].owner);
+            } else {
+                due = sooner(due, g_ports[i].deadline);
+            }
+        }
+        i++;
+    }
+    return due;
+}
+
+// The furthest ahead the thread sleeps at once: 2^20 ticks, about 17 minutes
+// of 1 ms ticks. A process chooses its receive timeout, so a deadline can be
+// up to the largest i32 ticks away. The kernel takes a deadline less than
+// 2^31 ticks ahead and compares it by difference, as this file does, so
+// such a wait would end on time; this bound keeps every wait the thread asks
+// for far inside that range all the same, for one wasted look every 17
+// minutes: the thread wakes, finds nothing due and sleeps again.
+const i32 LONGEST_SLEEP_TICKS = 0x100000;
+
+/**
+ * The tick for the thread to sleep until.
+ * @param due The next deadline, or 0 for none.
+ * @return due, or the tick LONGEST_SLEEP_TICKS from now when due is further
+ *         away; never 0 for a deadline, since 0 means none.
+ */
+i32 wake_tick(i32 due) {
+    if (due == 0) { return 0; }
+    i32 now = scheduler.ticks();
+    if (due - now > LONGEST_SLEEP_TICKS) {
+        i32 tick = now + LONGEST_SLEEP_TICKS;
+        if (tick == 0) { tick = 1; }
+        return tick;
+    }
+    return due;
+}
+
+/**
+ * The network thread: handles the frames that arrive and the deadlines, and
+ * sleeps when there is nothing left to do. Started at boot when the card's
+ * link is up.
+ */
+export void run() {
+    while (1) {
+        // Armed before the look, so a frame that lands in between is kept.
+        scheduler.arm_notification(KernelSignal::NET);
+        receive_some();
+        i32 due = run_timers();
+        // A frame still in the ring may have raised NET before the arm, or
+        // have been moved in from the card by pop(), which raises nothing:
+        // the thread goes round again instead of sleeping on it.
+        if (net_device.pending() == 0) {
+            scheduler.await_notification(KernelSignal::NET, wake_tick(due));
+        }
+    }
+}
+
+// --- starting --------------------------------------------------------------------
+
+/**
+ * Appends a byte as two hex digits.
+ * @param out The text.
+ * @param value 0..255.
+ */
+void append_hex(borrow Text<128> out, i32 value) {
+    str digits = "0123456789abcdef";
+    out.push((u8)digits.byte((value >> 4) & 0xF));
+    out.push((u8)digits.byte(value & 0xF));
+}
+
+/**
+ * Appends a number in decimal.
+ * @param out The text.
+ * @param value 0 or more.
+ */
+void append_decimal(borrow Text<128> out, i32 value) {
+    Text<12> digits = value.to_string();
+    out.append(digits.as_str());
+}
+
+/**
+ * Sets the interface up from the card: its MAC address, and the IPv4 address
+ * that follows from it. Call it once, at boot, when the card's link is up,
+ * then start `run` as a kernel thread. Logs one line either way, which says
+ * why when there is no address.
+ * @return False when the MAC address gives no address (its last byte is 0 or
+ *         255, the network's own address and its broadcast): there is no
+ *         network then.
+ */
+export bool init() {
+    net_device.read_mac(&g_mac.octets[0]);
+    i32 host = (i32)g_mac.octets[5];
+    // Room for the longest line, the one that says why there is no address
+    // (115 characters): append leaves out a part that does not fit whole.
+    Text<128> line = Text<128> {};
+    line.append("net: eth0 mac ");
+    i32 i = 0;
+    while (i < 6) {
+        if (i > 0) { line.push((u8)':'); }
+        append_hex(&line, (i32)g_mac.octets[i]);
+        i++;
+    }
+    if (host == 0 || host == 0xFF) {
+        line.append(" gives 10.0.0.");
+        append_decimal(&line, host);
+        line.append(" (10.0.0.N, N the MAC's last byte), which names no host: no network");
+        debug.println(line.as_str());
+        return false;
+    }
+    g_ip = ipv4.address(10, 0, 0, host);
+    i = 0;
+    while (i < myos_net_args.PING_DATA_LEN) {
+        g_ping_data[i] = (u8)i;
+        i++;
+    }
+    line.append(" inet 10.0.0.");
+    append_decimal(&line, host);
+    line.append("/24");
+    debug.println(line.as_str());
+    g_up = true;
+    return true;
+}
+
+/**
+ * Takes the interface down: every service answers NoNetwork from then on.
+ * Boot calls it when the thread cannot be started after init(): without it
+ * nothing would answer ARP, settle a ping or end a receive's wait, and a
+ * program would wait for an answer forever.
+ */
+export void down() {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    g_up = false;
+}
+
+// --- the services ------------------------------------------------------------
+
+/**
+ * NET_INFO: the interface and the counters.
+ * @return The interface, or Err(NoNetwork).
+ */
+export Result<NetInfo, NetError> info() {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    if (!g_up) { return Err(NetError::NoNetwork); }
+    NetDeviceCounters card = net_device.counters();
+    NetInfo result = NetInfo {};
+    i32 i = 0;
+    while (i < 6) {
+        result.mac[i] = g_mac.octets[i];
+        i++;
+    }
+    result.address = g_ip;
+    result.prefix_length = PREFIX_LENGTH;
+    result.counters = g_counters;
+    result.counters.card_overruns = card.device_overruns;
+    return Ok(result);
+}
+
+/**
+ * NET_PING: sends an echo request, or starts asking for its destination's
+ * MAC address and sends it once the answer comes.
+ * @param owner The process: the low 16 bits of its pid are the request's
+ *              Identifier, and it is who is told.
+ * @param destination Where it goes.
+ * @param sequence Its Sequence Number; the owner's ping with this number before is forgotten.
+ * @return Ok, or Err(NoNetwork, BadArgs, Unreachable or NoSlot).
+ */
+export Result<_, NetError> ping(Pid owner, i32 destination, i32 sequence) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    if (!g_up) { return Err(NetError::NoNetwork); }
+    if (sequence < 0 || sequence > 0xFFFF) { return Err(NetError::BadArgs); }
+    if (!routable(destination)) { return Err(NetError::Unreachable); }
+    i32 earlier = find_ping(owner, sequence);
+    if (earlier >= 0) { forget_ping(earlier); }
+    i32 slot = -1;
+    i32 i = 0;
+    while (i < g_pings.length && slot < 0) {
+        if (!g_pings[i].used) { slot = i; }
+        i++;
+    }
+    if (slot < 0) { return Err(NetError::NoSlot); }
+
+    Bytes frame = tx_frame();
+    Bytes data = endian.view((i32)(&g_ping_data[0]), myos_net_args.PING_DATA_LEN);
+    i32 message_length = icmp.HEADER_LEN + data.len();
+    i32 n = ethernet.HEADER_LEN;
+    n = n + ipv4.write_header(frame.from(n), g_ip, destination, ipv4.PROTOCOL_ICMP,
+                              message_length, ipv4.next_identification());
+    icmp.write_echo(frame.from(n), EchoType::Request, (i32)owner & 0xFFFF, sequence, data);
+    g_pings[slot] = Ping {
+        used: true,
+        owner: owner,
+        sequence: sequence,
+        destination: destination,
+        sent_clock: clock_now(),
+        deadline: scheduler.ticks() + PING_TIMEOUT_TICKS,
+        state: PingState::Waiting,
+        reply: PingReply {}
+    };
+    Result<_, NetError> sent = send_ip(destination, ipv4.HEADER_LEN + message_length, ipv4.PROTOCOL_ICMP, slot);
+    if (sent.is_err()) {
+        forget_ping(slot);
+        return sent;
+    }
+    wake_thread();   // for its deadline
+    return Ok(_);
+}
+
+/**
+ * NET_PING_RESULT: what became of a ping. A final answer forgets it.
+ * @param owner The process that sent it.
+ * @param sequence Its Sequence Number.
+ * @return Its reply, or Err(Pending) while it waits, Err(TimedOut),
+ *         Err(Unreachable), Err(BadArgs) when the owner has no such ping, or
+ *         Err(NoNetwork).
+ */
+export Result<PingReply, NetError> ping_result(Pid owner, i32 sequence) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    if (!g_up) { return Err(NetError::NoNetwork); }
+    i32 slot = find_ping(owner, sequence);
+    if (slot < 0) { return Err(NetError::BadArgs); }
+    Ping found = g_pings[slot];
+    if (found.state == PingState::Waiting) {
+        // The thread may not have run since the deadline passed.
+        if (scheduler.ticks() - found.deadline < 0) { return Err(NetError::Pending); }
+        found.state = PingState::TimedOut;
+    }
+    forget_ping(slot);
+    if (found.state == PingState::Replied) { return Ok(found.reply); }
+    if (found.state == PingState::Unreachable) { return Err(NetError::Unreachable); }
+    return Err(NetError::TimedOut);
+}
+
+/**
+ * NET_UDP_BIND: takes a port for a process.
+ * @param owner The process.
+ * @param port The port, 1 to 65535; 0 takes a free one from 49152 up.
+ * @return The port taken, or Err(NoNetwork, BadArgs, PortInUse or NoSlot).
+ */
+export Result<i32, NetError> udp_bind(Pid owner, i32 port) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    if (!g_up) { return Err(NetError::NoNetwork); }
+    if (port < 0 || port > 0xFFFF) { return Err(NetError::BadArgs); }
+    i32 slot = -1;
+    i32 i = 0;
+    while (i < g_ports.length && slot < 0) {
+        if (!g_ports[i].used) { slot = i; }
+        i++;
+    }
+    if (slot < 0) { return Err(NetError::NoSlot); }
+    if (port == 0) {
+        // The ephemeral ports in turn; fewer than all of them are ever held.
+        while (find_port(g_next_ephemeral) >= 0) {
+            g_next_ephemeral++;
+            if (g_next_ephemeral > 0xFFFF) { g_next_ephemeral = FIRST_EPHEMERAL_PORT; }
+        }
+        port = g_next_ephemeral;
+        g_next_ephemeral++;
+        if (g_next_ephemeral > 0xFFFF) { g_next_ephemeral = FIRST_EPHEMERAL_PORT; }
+    } else if (find_port(port) >= 0) {
+        return Err(NetError::PortInUse);
+    }
+    g_ports[slot] = UdpPort {
+        used: true, port: port, owner: owner, head: 0, count: 0,
+        waiting: false, deadline: 0, expired: false
+    };
+    return Ok(port);
+}
+
+/**
+ * NET_UDP_SEND: sends a datagram from one of a process's ports.
+ * @param owner The process.
+ * @param port Its port the datagram is sent from.
+ * @param destination Where it goes.
+ * @param destination_port The port there.
+ * @param data Its bytes, in kernel memory.
+ * @return Ok when it went or waits for the destination's MAC address, or
+ *         Err(NoNetwork, NoPort, BadArgs, TooLong, Unreachable or NoSlot).
+ */
+export Result<_, NetError> udp_send(Pid owner, i32 port, i32 destination, i32 destination_port, Bytes data) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    if (!g_up) { return Err(NetError::NoNetwork); }
+    if (own_port(owner, port) < 0) { return Err(NetError::NoPort); }
+    if (destination_port < 1 || destination_port > 0xFFFF) { return Err(NetError::BadArgs); }
+    if (data.len() > myos_net_args.UDP_DATA_MAX) { return Err(NetError::TooLong); }
+    if (!routable(destination)) { return Err(NetError::Unreachable); }
+    Bytes frame = tx_frame();
+    i32 udp_length = udp.HEADER_LEN + data.len();
+    i32 n = ethernet.HEADER_LEN;
+    n = n + ipv4.write_header(frame.from(n), g_ip, destination, ipv4.PROTOCOL_UDP,
+                              udp_length, ipv4.next_identification());
+    udp.write(frame.from(n), g_ip, destination, port, destination_port, data);
+    return send_ip(destination, ipv4.HEADER_LEN + udp_length, ipv4.PROTOCOL_UDP, -1);
+}
+
+/**
+ * NET_UDP_RECV: takes the oldest datagram a process's port received. A port
+ * keeps one deadline, not one for each thread that waits on it, so one
+ * thread receives on a port at a time: an untimed receive cancels another
+ * thread's deadline, and an expiry ends whichever receive asks first.
+ * @param owner The process.
+ * @param port Its port.
+ * @param timeout Ticks to wait in all before TimedOut; 0 or less for no
+ *                limit. The first Pending answer of a wait starts the clock.
+ * @param into Kernel memory the data is copied to; data past its end is dropped.
+ * @return Where the datagram came from and the bytes copied, or Err(Pending),
+ *         Err(TimedOut), Err(NoPort) or Err(NoNetwork).
+ */
+export Result<UdpReceived, NetError> udp_recv(Pid owner, i32 port, i32 timeout, Bytes into) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    if (!g_up) { return Err(NetError::NoNetwork); }
+    i32 slot = own_port(owner, port);
+    if (slot < 0) { return Err(NetError::NoPort); }
+    borrow UdpPort held = &g_ports[slot];
+    if (held.count > 0) {
+        i32 entry = slot * QUEUE_DEPTH + held.head;
+        UdpReceived received = g_queued[entry];
+        if (received.length > into.len()) { received.length = into.len(); }
+        into.put_bytes(0, queued_data(entry).slice(0, received.length));
+        held.head = (held.head + 1) % QUEUE_DEPTH;
+        held.count--;
+        held.waiting = false;
+        held.expired = false;
+        return Ok(received);
+    }
+    if (held.expired) {
+        held.expired = false;
+        return Err(NetError::TimedOut);
+    }
+    if (timeout <= 0) {
+        held.waiting = false;
+    } else if (!held.waiting) {
+        held.waiting = true;
+        held.deadline = scheduler.ticks() + timeout;
+        wake_thread();   // for the deadline
+    } else if (scheduler.ticks() - held.deadline >= 0) {
+        held.waiting = false;
+        return Err(NetError::TimedOut);
+    }
+    return Err(NetError::Pending);
+}
+
+/**
+ * NET_UDP_CLOSE: gives a port back; what it still queued is dropped.
+ * @param owner The process.
+ * @param port Its port; one it does not hold is left alone.
+ */
+export void udp_close(Pid owner, i32 port) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    i32 slot = own_port(owner, port);
+    if (slot < 0) { return; }
+    UdpPort closed = UdpPort {};
+    g_ports[slot] = closed;
+}
+
+/**
+ * Lets go of what a process that ended held: its ports and its pings.
+ * @param pid The process.
+ */
+export void process_gone(Pid pid) {
+    bool was_enabled = irq.save_disable();
+    defer irq.restore(was_enabled);
+    i32 i = 0;
+    while (i < g_ports.length) {
+        if (g_ports[i].used && g_ports[i].owner == pid) {
+            UdpPort closed = UdpPort {};
+            g_ports[i] = closed;
+        }
+        i++;
+    }
+    i = 0;
+    while (i < g_pings.length) {
+        if (g_pings[i].used && g_pings[i].owner == pid) { forget_ping(i); }
+        i++;
+    }
+}

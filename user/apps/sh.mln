@@ -125,6 +125,10 @@ bool run_line(str line) {
         ulib.println("ls [dir]      list the disk, or a directory (bin, apps)");
         ulib.println("echo <text>   print the text");
         ulib.println("cat <file>    print a file");
+        ulib.println("ip [-s]       the network interface (-s: and what it counted)");
+        ulib.println("ping <ip> [-c count]  send echo requests to a host");
+        ulib.println("udp listen <port> [-n count]  print and echo datagrams");
+        ulib.println("udp send <ip> <port> <text>  send a datagram, print the reply");
         ulib.println("clear         clear the screen");
         ulib.println("exit          end the shell, and its window");
         ulib.println("<program> [args]  start a program in /bin or /apps (or: run <program>)");

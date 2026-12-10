@@ -1,0 +1,154 @@
+namespace test_net_icmp;
+
+import assert from "@std/testing/assert.mln";
+import { assert_eq } from "@std/testing/assert.mln";
+import endian from "@os/net/endian.mln";
+import { Bytes } from "@os/net/endian.mln";
+import checksum from "@os/net/checksum.mln";
+import ethernet from "@os/net/ethernet.mln";
+import { EthernetFrame } from "@os/net/ethernet.mln";
+import ipv4 from "@os/net/ipv4.mln";
+import { Ipv4Packet } from "@os/net/ipv4.mln";
+import icmp from "@os/net/icmp.mln";
+import { IcmpEcho, IcmpError, EchoType } from "@os/net/icmp.mln";
+import { Result } from "@std/core/result.mln";
+import net_frames from "frames.mln";
+
+u8 g_data[5] = { 0x68, 0x65, 0x6c, 0x6c, 0x6f };
+
+/** Whether `icmp.parse_echo` turns `message` down for `expected`. */
+bool refused(Bytes message, IcmpError expected) {
+    return case icmp.parse_echo(message) of {
+        Ok(_) -> false;
+        Err(error) -> error == expected;
+    };
+}
+
+/** The ICMP message in the Linux host's echo request: bytes 34..97 of its frame. */
+Bytes linux_echo() {
+    return net_frames.echo_request().from(ethernet.HEADER_LEN + ipv4.HEADER_LEN);
+}
+
+/** A copy of that message, which a test may change. */
+Bytes echo_copy() {
+    return net_frames.copy(net_frames.echo_request()).from(ethernet.HEADER_LEN + ipv4.HEADER_LEN);
+}
+
+/** Stores the right Checksum for a message a test changed. */
+void fix_checksum(Bytes message) {
+    message.put_be16(2, 0);
+    message.put_be16(2, checksum.compute(message));
+}
+
+/*@Test "a ping from Linux is answered byte for byte" { step: 20000000; }*/
+void a_ping_from_linux_is_answered_byte_for_byte() {
+    // The receive path: Ethernet, then IPv4, then ICMP.
+    EthernetFrame link = case ethernet.parse(net_frames.echo_request()) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the frame is accepted"); return; });
+    };
+    Ipv4Packet packet = case ipv4.parse(link.payload) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the packet is accepted"); return; });
+    };
+    IcmpEcho request = case icmp.parse_echo(packet.payload) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the echo request is accepted"); return; });
+    };
+    assert.assert_true(request.type == EchoType::Request, "byte 0: Type 8, an echo request");
+    assert_eq<i32>(request.identifier, 7, "bytes 4..5: Identifier 7");
+    assert_eq<i32>(request.sequence_number, 1, "bytes 6..7: Sequence Number 1");
+    assert_eq<i32>(request.data.len(), 56, "56 bytes of data");
+    assert_eq<i32>(request.data.byte(16), 0x10, "after the 16-byte timestamp, 10 11 12 ..");
+    assert_eq<i32>(request.data.byte(55), 0x37, ".. up to 37");
+
+    // The send path builds the reply layer by layer in one frame buffer.
+    Bytes frame = net_frames.buffer(1518, 0xAA);
+    i32 length = ethernet.write_header(frame, link.source, net_frames.a_mac(), ethernet.TYPE_IPV4);
+    i32 message_length = icmp.HEADER_LEN + request.data.len();
+    length = length + ipv4.write_header(frame.from(length), packet.destination, packet.source,
+                                        ipv4.PROTOCOL_ICMP, message_length, 1);
+    assert_eq<i32>(icmp.write_echo(frame.from(length), EchoType::Reply, request.identifier,
+                                   request.sequence_number, request.data), message_length,
+        "the reply is as long as the request");
+    length = ethernet.pad(frame, length + message_length);
+    assert.assert_true(net_frames.same(frame.slice(0, length), net_frames.echo_reply()),
+        "A's echo reply is what Linux's ping expects, byte for byte");
+
+    IcmpEcho reply = case icmp.parse_echo(frame.slice(34, length)) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the reply reads back"); return; });
+    };
+    assert.assert_true(reply.type == EchoType::Reply, "as an echo reply");
+    assert.assert_true(net_frames.same(reply.data, request.data), "carrying the same data");
+}
+
+/*@Test "a request is built around any data" { step: 20000000; }*/
+void a_request_is_built_around_any_data() {
+    Bytes data = endian.view((i32)&g_data[0], g_data.length);
+    Bytes message = net_frames.buffer(64, 0xAA);
+    assert_eq<i32>(icmp.write_echo(message, EchoType::Request, 0x1234, 0xFFFF, data), 13,
+        "an echo request with 5 bytes of data is 13 bytes");
+    assert_eq<i32>(message.byte(13), 0xAA, "and nothing after it is written");
+    IcmpEcho back = case icmp.parse_echo(message.slice(0, 13)) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "an odd-length message checks out"); return; });
+    };
+    assert.assert_true(back.type == EchoType::Request, "Type 8");
+    assert_eq<i32>(back.identifier, 0x1234, "the Identifier");
+    assert_eq<i32>(back.sequence_number, 0xFFFF, "the Sequence Number");
+    assert.assert_true(net_frames.same(back.data, data), "and the data, byte for byte");
+
+    // Data already in place after the header is kept as it is.
+    message = net_frames.buffer(64, 0x5A);
+    assert_eq<i32>(icmp.write_echo(message, EchoType::Request, 1, 2, message.slice(8, 64)), 64,
+        "data written into the buffer first needs no copy");
+    IcmpEcho in_place = case icmp.parse_echo(message) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "and checks out"); return; });
+    };
+    assert_eq<i32>(in_place.data.byte(55), 0x5A, "with its bytes unchanged");
+
+    Bytes empty = data.slice(0, 0);
+    message = net_frames.buffer(8, 0xAA);
+    assert_eq<i32>(icmp.write_echo(message, EchoType::Reply, 1, 2, empty), 8, "an echo with no data is 8 bytes");
+    assert.assert_true(case icmp.parse_echo(message) of { Ok(_) -> true; Err(_) -> false; }, "and is accepted");
+    message = net_frames.buffer(12, 0xAA);
+    assert_eq<i32>(icmp.write_echo(message, EchoType::Reply, 1, 2, data), 0, "13 bytes do not fit in 12");
+    assert_eq<i32>(message.byte(0), 0xAA, "and nothing is written");
+}
+
+/*@Test "malformed ICMP messages are dropped" { step: 20000000; }*/
+void malformed_icmp_messages_are_dropped() {
+    Bytes message = linux_echo();
+    i32 length = 0;
+    while (length < icmp.HEADER_LEN) {
+        assert.assert_true(refused(message.slice(0, length), IcmpError::TooShort),
+            "a message cut short in its header is TooShort");
+        length++;
+    }
+    while (length < message.len()) {
+        assert.assert_true(refused(message.slice(0, length), IcmpError::BadChecksum),
+            "a message that lost some of its data no longer checks out");
+        length++;
+    }
+
+    Bytes changed = echo_copy();
+    changed.put_byte(20, changed.byte(20) ^ 0x80);
+    assert.assert_true(refused(changed, IcmpError::BadChecksum), "nor does one with a changed data byte");
+    changed = echo_copy();
+    changed.put_byte(0, 3);
+    fix_checksum(changed);
+    assert.assert_true(refused(changed, IcmpError::NotEcho), "Type 3 (destination unreachable) is not an echo");
+    changed.put_byte(0, 13);
+    fix_checksum(changed);
+    assert.assert_true(refused(changed, IcmpError::NotEcho), "nor is Type 13 (timestamp)");
+    changed.put_byte(0, 8);
+    changed.put_byte(1, 1);
+    fix_checksum(changed);
+    assert.assert_true(refused(changed, IcmpError::NotEcho), "an echo request's Code must be 0");
+    changed.put_byte(1, 0);
+    fix_checksum(changed);
+    assert.assert_true(case icmp.parse_echo(changed) of { Ok(_) -> true; Err(_) -> false; },
+        "with Code 0 it is an echo request again");
+}

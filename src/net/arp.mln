@@ -1,0 +1,232 @@
+/**
+ * ARP, the Address Resolution Protocol (RFC 826): how a host finds the MAC
+ * address that goes with an IPv4 address on its link.
+ *
+ * To send a packet to 10.0.0.2, a host needs 10.0.0.2's MAC address for the
+ * frame's destination. It broadcasts a request, "who has 10.0.0.2? tell
+ * 10.0.0.1", and 10.0.0.2 answers with a reply sent to the asker alone that
+ * carries its own MAC address. Both keep what they learned in a small cache
+ * (`ArpCache`), so the next packet goes out at once.
+ *
+ * An ARP packet for Ethernet and IPv4 is 28 bytes. RFC 826's names for the
+ * fields are in brackets:
+ *
+ *   offset  size  field
+ *        0     2  hardware type [ar$hrd]: 1 = Ethernet
+ *        2     2  protocol type [ar$pro]: 0x0800 = IPv4
+ *        4     1  hardware address length [ar$hln]: 6
+ *        5     1  protocol address length [ar$pln]: 4
+ *        6     2  operation [ar$op]: 1 = request, 2 = reply
+ *        8     6  sender hardware address [ar$sha]
+ *       14     4  sender protocol address [ar$spa]
+ *       18     6  target hardware address [ar$tha]: zero in a request, which
+ *                 asks for it
+ *       24     4  target protocol address [ar$tpa]
+ *
+ * Over Ethernet the packet follows a 14-byte header with EtherType 0x0806 and
+ * is padded to a 60-byte frame (`ethernet.pad`); `parse` ignores the padding.
+ */
+namespace arp;
+
+import { Bytes } from "endian.mln";
+import ethernet from "ethernet.mln";
+import { MacAddr } from "ethernet.mln";
+import { Result } from "@std/core/result.mln";
+import { Option } from "@std/core/option.mln";
+
+/** Length of an ARP packet for Ethernet and IPv4. */
+export const i32 PACKET_LEN = 28;
+
+const i32 HRD_ETHERNET = 1;     // ar$hrd for Ethernet
+const i32 HLN_ETHERNET = 6;     // ar$hln: a MAC address is 6 bytes
+const i32 PLN_IPV4 = 4;         // ar$pln: an IPv4 address is 4 bytes
+
+/** The operation [ar$op]; each value is the number on the wire. */
+export enum ArpOp {
+    Request = 1,   // "who has tpa? tell spa"
+    Reply = 2,     // "spa is at sha"
+}
+
+/**
+ * A received ARP packet, taken apart. The four lengths and types it must
+ * have are checked by `parse` and not kept.
+ * @property op Bytes 6..7 [ar$op]: request or reply.
+ * @property sha Bytes 8..13 [ar$sha]: the sender's MAC address.
+ * @property spa Bytes 14..17 [ar$spa]: the sender's IPv4 address.
+ * @property tha Bytes 18..23 [ar$tha]: the target's MAC address (zero in a
+ *           request).
+ * @property tpa Bytes 24..27 [ar$tpa]: the target's IPv4 address, the one
+ *           a request asks about.
+ */
+export struct ArpPacket {
+    ArpOp op;
+    MacAddr sha;
+    i32 spa;
+    MacAddr tha;
+    i32 tpa;
+};
+
+/** Why an ARP packet was not accepted. */
+export enum ArpError {
+    TooShort,           // fewer than PACKET_LEN bytes
+    Unsupported,        // not Ethernet (1) and IPv4 (0x0800) with lengths 6 and 4
+    UnknownOperation,   // ar$op other than 1 (request) and 2 (reply)
+}
+
+/**
+ * Takes a received ARP packet apart. The length is checked before any field
+ * is read; bytes after the 28 (Ethernet padding) are ignored.
+ * @param packet The Ethernet frame's payload.
+ * @return The packet's fields, or why it is dropped.
+ */
+export Result<ArpPacket, ArpError> parse(Bytes packet) {
+    if (packet.len() < PACKET_LEN) { return Err(ArpError::TooShort); }
+    if (packet.be16(0) != HRD_ETHERNET || packet.be16(2) != ethernet.TYPE_IPV4
+        || packet.byte(4) != HLN_ETHERNET || packet.byte(5) != PLN_IPV4) {
+        return Err(ArpError::Unsupported);
+    }
+    i32 operation = packet.be16(6);
+    ArpOp op = ArpOp::Request;
+    if (operation == (i32)ArpOp::Reply) {
+        op = ArpOp::Reply;
+    } else if (operation != (i32)ArpOp::Request) {
+        return Err(ArpError::UnknownOperation);
+    }
+    ArpPacket parsed = ArpPacket {
+        op: op,
+        sha: ethernet.read_mac(packet, 8),
+        spa: packet.be32(14),
+        tha: ethernet.read_mac(packet, 18),
+        tpa: packet.be32(24)
+    };
+    return Ok(parsed);
+}
+
+/**
+ * Writes a 28-byte ARP packet for Ethernet and IPv4.
+ * @param packet Where the packet goes.
+ * @param op Bytes 6..7 [ar$op].
+ * @param sha Bytes 8..13 [ar$sha].
+ * @param spa Bytes 14..17 [ar$spa].
+ * @param tha Bytes 18..23 [ar$tha].
+ * @param tpa Bytes 24..27 [ar$tpa].
+ * @return PACKET_LEN, or 0 when `packet` is too short (nothing is written).
+ */
+i32 write(Bytes packet, ArpOp op, MacAddr sha, i32 spa, MacAddr tha, i32 tpa) {
+    if (packet.len() < PACKET_LEN) { return 0; }
+    packet.put_be16(0, HRD_ETHERNET);
+    packet.put_be16(2, ethernet.TYPE_IPV4);
+    packet.put_byte(4, HLN_ETHERNET);
+    packet.put_byte(5, PLN_IPV4);
+    packet.put_be16(6, (i32)op);
+    ethernet.write_mac(packet, 8, sha);
+    packet.put_be32(14, spa);
+    ethernet.write_mac(packet, 18, tha);
+    packet.put_be32(24, tpa);
+    return PACKET_LEN;
+}
+
+/**
+ * Writes a request asking for `tpa`'s MAC address. It goes in a frame to
+ * `ethernet.broadcast()`, since the target's address is what is not known.
+ * @param packet Where the packet goes: the frame buffer after its header.
+ * @param sha This host's MAC address.
+ * @param spa This host's IPv4 address.
+ * @param tpa The IPv4 address whose MAC address is wanted.
+ * @return PACKET_LEN, or 0 when `packet` is too short (nothing is written).
+ */
+export i32 write_request(Bytes packet, MacAddr sha, i32 spa, i32 tpa) {
+    MacAddr unknown = MacAddr {};
+    return write(packet, ArpOp::Request, sha, spa, unknown, tpa);
+}
+
+/**
+ * Writes the reply to a request for this host's address (RFC 826: the
+ * sender fields become the target fields, and this host fills in the
+ * sender fields). It goes in a frame to `request.sha`.
+ * @param packet Where the packet goes: the frame buffer after its header.
+ * @param sha This host's MAC address: the answer.
+ * @param spa This host's IPv4 address (the request's tpa).
+ * @param request The request being answered.
+ * @return PACKET_LEN, or 0 when `packet` is too short (nothing is written).
+ */
+export i32 write_reply(Bytes packet, MacAddr sha, i32 spa, ArpPacket request) {
+    return write(packet, ArpOp::Reply, sha, spa, request.sha, request.spa);
+}
+
+/**
+ * One entry of the ARP cache.
+ * @property used Whether the entry holds an address; a new cache has none.
+ * @property ip The IPv4 address.
+ * @property mac Its MAC address.
+ * @property updated When it was last learned (the `now` given to `insert`),
+ *           which gives the entry its age.
+ */
+export struct ArpEntry {
+    bool used;
+    i32 ip;
+    MacAddr mac;
+    i32 updated;
+};
+
+/**
+ * The ARP cache: up to 8 IPv4 addresses and their MAC addresses, so a
+ * packet to a host already asked about needs no request. The zero value
+ * (`ArpCache {}`) is empty. Entries do not expire; when all 8 are in use, a
+ * new address takes the place of the oldest.
+ * @property entries The entries, in no particular order.
+ */
+export struct ArpCache {
+    ArpEntry entries[8];
+};
+
+/**
+ * The MAC address cached for `ip`.
+ * @param ip An IPv4 address.
+ * @return Its MAC address, or None when the cache does not hold `ip`.
+ */
+export Option<MacAddr> (ArpCache cache) lookup(i32 ip) {
+    i32 i = 0;
+    while (i < cache.entries.length) {
+        ArpEntry entry = cache.entries[i];
+        if (entry.used && entry.ip == ip) { return Some(entry.mac); }
+        i++;
+    }
+    return None;
+}
+
+/**
+ * Remembers `mac` as `ip`'s MAC address. An entry that already holds `ip`
+ * is brought up to date; otherwise a free entry is taken, and when none is
+ * free, the oldest entry (the longest since it was updated) is replaced.
+ * @param ip The IPv4 address.
+ * @param mac Its MAC address.
+ * @param now The current time in any unit that counts up, such as the
+ *            kernel's ticks. Only differences are used, so it may wrap.
+ */
+export void (borrow ArpCache cache) insert(i32 ip, MacAddr mac, i32 now) {
+    ArpEntry learned = ArpEntry { used: true, ip: ip, mac: mac, updated: now };
+    i32 i = 0;
+    while (i < cache.entries.length) {
+        if (cache.entries[i].used && cache.entries[i].ip == ip) {
+            cache.entries[i] = learned;
+            return;
+        }
+        i++;
+    }
+    i = 0;
+    while (i < cache.entries.length) {
+        if (!cache.entries[i].used) {
+            cache.entries[i] = learned;
+            return;
+        }
+        i++;
+    }
+    i32 oldest = 0;
+    i = 1;
+    while (i < cache.entries.length) {
+        if (now - cache.entries[i].updated > now - cache.entries[oldest].updated) { oldest = i; }
+        i++;
+    }
+    cache.entries[oldest] = learned;
+}

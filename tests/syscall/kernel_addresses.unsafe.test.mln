@@ -127,7 +127,7 @@ void an_os_call_record_in_kernel_memory_is_refused() {
     // words, so null pointers and lengths. Taken, it would do something.
     i32 secret = test_user.kernel_bytes(256, 0);
     i32 service = OsService::REQUEST;
-    while (service <= OsService::LOG) {
+    while (service <= OsService::NET_UDP_CLOSE) {
         assert_eq<i32>(os_call(service, secret), BAD, "a record in kernel memory is refused");
         assert_eq<i32>(g_value, secret, "r2 names the record");
         service++;

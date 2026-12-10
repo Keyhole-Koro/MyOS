@@ -1,0 +1,111 @@
+/**
+ * ICMP echo (RFC 792): what `ping` sends, and the answer it waits for.
+ *
+ * An ICMP message is the data of an IPv4 packet with Protocol 1. Echo is
+ * the only kind of message this stack takes:
+ *
+ *   offset  size  field
+ *        0     1  Type: 8 = echo request, 0 = echo reply
+ *        1     1  Code: 0
+ *        2     2  Checksum (RFC 1071), over the whole message
+ *        4     2  Identifier: picked by the sender, so replies find the
+ *                 `ping` that asked
+ *        6     2  Sequence Number: counts the requests of one `ping`
+ *        8     -  Data: any bytes; the reply carries them back unchanged
+ *
+ * A host that receives an echo request answers with an echo reply that has
+ * the same Identifier, Sequence Number and Data. Linux's `ping` sends 56
+ * bytes of data, a timestamp and then the bytes 10 11 12 ... 37, so the
+ * message is 64 bytes and the IPv4 packet 84.
+ */
+namespace icmp;
+
+import { Bytes } from "endian.mln";
+import checksum from "checksum.mln";
+import { Result } from "@std/core/result.mln";
+
+/** Length of the echo header, before the data. */
+export const i32 HEADER_LEN = 8;
+
+/** The Type of an echo message; each value is the number on the wire. */
+export enum EchoType {
+    Reply = 0,
+    Request = 8,
+}
+
+/**
+ * A received echo request or reply, taken apart.
+ * @property type Byte 0, Type: request or reply.
+ * @property identifier Bytes 4..5, Identifier.
+ * @property sequence_number Bytes 6..7, Sequence Number.
+ * @property data Byte 8 to the end of the message: the Data.
+ */
+export struct IcmpEcho {
+    EchoType type;
+    i32 identifier;
+    i32 sequence_number;
+    Bytes data;
+};
+
+/** Why an ICMP message was not accepted. */
+export enum IcmpError {
+    TooShort,      // fewer than HEADER_LEN bytes
+    BadChecksum,   // the Checksum does not match the message
+    NotEcho,       // a Type other than 0 and 8, or a Code other than 0
+}
+
+/**
+ * Takes a received echo request or reply apart, after checking its length
+ * and its checksum.
+ * @param message The IPv4 packet's payload, cut to its Total Length.
+ * @return The message's fields, or why it is dropped.
+ */
+export Result<IcmpEcho, IcmpError> parse_echo(Bytes message) {
+    if (message.len() < HEADER_LEN) { return Err(IcmpError::TooShort); }
+    // Summed with its checksum in place, an intact message comes to 0.
+    if (checksum.compute(message) != 0) { return Err(IcmpError::BadChecksum); }
+    i32 type_number = message.byte(0);
+    EchoType type = EchoType::Request;
+    if (type_number == (i32)EchoType::Reply) {
+        type = EchoType::Reply;
+    } else if (type_number != (i32)EchoType::Request) {
+        return Err(IcmpError::NotEcho);
+    }
+    if (message.byte(1) != 0) { return Err(IcmpError::NotEcho); }   // Code
+    IcmpEcho parsed = IcmpEcho {
+        type: type,
+        identifier: message.be16(4),
+        sequence_number: message.be16(6),
+        data: message.from(HEADER_LEN)
+    };
+    return Ok(parsed);
+}
+
+/**
+ * Writes an echo request or reply: copies `data` in after the header, then
+ * fills in the header and the checksum over the whole message.
+ * @param message Where the message goes: the frame buffer after the IPv4
+ *                header.
+ * @param type Request, or Reply to answer a request.
+ * @param identifier Identifier (a reply repeats the request's).
+ * @param sequence_number Sequence Number (a reply repeats the request's).
+ * @param data The Data, copied byte for byte (a reply repeats the
+ *             request's). It may already be in place at
+ *             `message.from(HEADER_LEN)`.
+ * @return The message's length, HEADER_LEN + `data.len()`; or 0 when it
+ *         would not fit in `message`, and then nothing is written.
+ */
+export i32 write_echo(Bytes message, EchoType type, i32 identifier, i32 sequence_number, Bytes data) {
+    if (data.len() > message.len() - HEADER_LEN) { return 0; }
+    i32 length = HEADER_LEN + data.len();
+    // The data first: if it overlaps where the header goes, it is read
+    // before the header is written over it.
+    message.put_bytes(HEADER_LEN, data);
+    message.put_byte(0, (i32)type);
+    message.put_byte(1, 0);
+    message.put_be16(2, 0);   // the checksum is computed with its own field at 0
+    message.put_be16(4, identifier);
+    message.put_be16(6, sequence_number);
+    message.put_be16(2, checksum.compute(message.slice(0, length)));
+    return length;
+}

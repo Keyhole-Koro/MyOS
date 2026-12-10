@@ -1,0 +1,246 @@
+namespace app;
+
+import ulib from "../lib/ulib.mln";
+import net from "@std/hosted/net.mln";
+import { UdpMessage } from "@std/hosted/net.mln";
+import process from "@std/hosted/process.mln";
+import { Result } from "@std/core/result.mln";
+import { Option } from "@std/core/option.mln";
+import { Text } from "@std/text/text.mln";
+import str from "@std/text/str.mln";
+import { NetError } from "@contracts/myos/net-args.contract.mln";
+
+// udp: sends and receives UDP datagrams.
+//
+//     udp listen <port> [-n count]
+//         udp: listening on port 7
+//         udp: 5 bytes from 10.0.0.1:49152: hello
+//     Prints each datagram that comes to the port and sends it back to where
+//     it came from, unless that is port 0, which means "no port to answer"
+//     (RFC 768); stops after `count` of them with -n, else runs on.
+//
+//     udp send <address> <port> <text>
+//         udp: reply from 10.0.0.2:7: hello
+//     Sends the text from a free port (49152 up) and waits up to two seconds
+//     for a datagram back: `udp: no reply` when none comes.
+//
+// Times assume the timer's default tick of 1 ms (the emulator's --timer-interval 1000).
+
+const i32 REPLY_WAIT_TICKS = 2000;   // two seconds
+
+/**
+ * A word of a command line: where it starts and ends.
+ * @property start Index of its first byte.
+ * @property end Index just past its last byte; equal to start when no word is left.
+ */
+struct Span {
+    i32 start;
+    i32 end;
+};
+
+/**
+ * Finds the word after `at`, skipping the spaces before it.
+ * @param line The command line.
+ * @param at Where to start looking.
+ */
+Span next_word(str line, i32 at) {
+    while (at < line.length && line.byte(at) == ' ') { at++; }
+    i32 end = at;
+    while (end < line.length && line.byte(end) != ' ') { end++; }
+    return Span { start: at, end: end };
+}
+
+/**
+ * The bytes from `start` to `end` of the line.
+ * @param line The command line.
+ * @param start First byte.
+ * @param end Just past the last byte.
+ */
+str part(str line, i32 start, i32 end) {
+    Option<str> view = line.slice(start, end);
+    return case view of { Some(found) -> found; None -> ""; };
+}
+
+/**
+ * Reads a decimal number: digits only.
+ * @param text The word.
+ * @return The number, or -1 when the word is not one (or is far too big).
+ */
+i32 whole_number(str text) {
+    if (text.is_empty() || text.length > 6) { return -1; }
+    i32 value = 0;
+    i32 i = 0;
+    while (i < text.length) {
+        i32 c = text.byte(i);
+        if (c < '0' || c > '9') { return -1; }
+        value = value * 10 + (c - '0');
+        i++;
+    }
+    return value;
+}
+
+/**
+ * Reads a port number, 1 to 65535.
+ * @param text The word.
+ * @return The port, or -1 when the word is not one.
+ */
+i32 port_number(str text) {
+    i32 port = whole_number(text);
+    if (port < 1 || port > 65535) { return -1; }
+    return port;
+}
+
+/** Prints the usage lines. */
+i32 usage() {
+    ulib.println("usage: udp listen <port> [-n count]");
+    ulib.println("       udp send <address> <port> <text>");
+    return 1;
+}
+
+/**
+ * Prints `udp: ` and why something failed.
+ * @param error What went wrong.
+ * @return 1, the exit code.
+ */
+i32 failed(NetError error) {
+    ulib.print("udp: ");
+    ulib.println(error.describe());
+    return 1;
+}
+
+/**
+ * Prints where a datagram came from: 10.0.0.1:49152.
+ * @param message The datagram.
+ */
+void print_source(UdpMessage message) {
+    Text<16> address = net.format_ip(message.source);
+    ulib.print(address.as_str());
+    ulib.print(":");
+    ulib.print_i32(message.source_port);
+}
+
+/**
+ * `udp listen <port> [-n count]`: prints each datagram that comes and sends it back.
+ * @param port The port.
+ * @param count Datagrams to take before it stops; 0 for no end.
+ * @return 0, or 1 when the port could not be had.
+ */
+i32 listen(i32 port, i32 count) {
+    case net.udp_bind(port) of {
+        Ok(_) -> _;
+        Err(error) -> ({ return failed(error); });
+    };
+    ulib.print("udp: listening on port ");
+    ulib.print_i32(port);
+    ulib.println("");
+    i32 taken = 0;
+    while (count == 0 || taken < count) {
+        UdpMessage message = case net.udp_recv(port, 0) of {
+            Ok(value) -> value;
+            Err(error) -> ({
+                net.udp_close(port);
+                return failed(error);
+            });
+        };
+        ulib.print("udp: ");
+        ulib.print_i32(message.length);
+        ulib.print(" bytes from ");
+        print_source(message);
+        ulib.print(": ");
+        ulib.println(message.text());
+        if (message.source_port != 0) {
+            case net.udp_send(port, message.source, message.source_port, message.text()) of {
+                Ok(_) -> _;
+                Err(error) -> ({ failed(error); });
+            };
+        }
+        taken++;
+    }
+    net.udp_close(port);
+    return 0;
+}
+
+/**
+ * `udp send <address> <port> <text>`: sends the text and waits for a datagram back.
+ * @param ip Where it goes.
+ * @param port The port there.
+ * @param text What it carries.
+ * @return 0 when a reply came, otherwise 1.
+ */
+i32 send(i32 ip, i32 port, str text) {
+    i32 own = case net.udp_bind(0) of {
+        Ok(value) -> value;
+        Err(error) -> ({ return failed(error); });
+    };
+    case net.udp_send(own, ip, port, text) of {
+        Ok(_) -> _;
+        Err(error) -> ({
+            net.udp_close(own);
+            return failed(error);
+        });
+    };
+    i32 code = 0;
+    case net.udp_recv(own, REPLY_WAIT_TICKS) of {
+        Ok(message) -> ({
+            ulib.print("udp: reply from ");
+            print_source(message);
+            ulib.print(": ");
+            ulib.println(message.text());
+        });
+        Err(NetError::TimedOut) -> ({
+            ulib.println("udp: no reply");
+            code = 1;
+        });
+        Err(error) -> ({ code = failed(error); });
+    };
+    net.udp_close(own);
+    return code;
+}
+
+/**
+ * Runs `udp listen` or `udp send` as the arguments say.
+ * @return 0 when it did, otherwise 1.
+ */
+export i32 main() {
+    Text<128> arguments = process.args();
+    str line = arguments.as_str();
+    Span verb = next_word(line, 0);
+    str command = part(line, verb.start, verb.end);
+    if (command == "listen") {
+        Span port_word = next_word(line, verb.end);
+        i32 port = port_number(part(line, port_word.start, port_word.end));
+        if (port < 0) { return usage(); }
+        i32 count = 0;
+        Span option = next_word(line, port_word.end);
+        if (option.start != option.end) {
+            if (part(line, option.start, option.end) != "-n") { return usage(); }
+            Span value = next_word(line, option.end);
+            count = whole_number(part(line, value.start, value.end));
+            if (count < 1) { return usage(); }
+            Span rest = next_word(line, value.end);
+            if (rest.start != rest.end) { return usage(); }
+        }
+        return listen(port, count);
+    }
+    if (command == "send") {
+        Span address_word = next_word(line, verb.end);
+        str address = part(line, address_word.start, address_word.end);
+        i32 ip = case net.parse_ip(address) of {
+            Some(value) -> value;
+            None -> ({
+                if (address.is_empty()) { return usage(); }
+                ulib.print("udp: ");
+                ulib.print(address);
+                ulib.println(": bad address");
+                return 1;
+            });
+        };
+        Span port_word = next_word(line, address_word.end);
+        i32 port = port_number(part(line, port_word.start, port_word.end));
+        if (port < 0) { return usage(); }
+        // The text is the rest of the line, spaces and all.
+        Span text = next_word(line, port_word.end);
+        return send(ip, port, part(line, text.start, line.length));
+    }
+    return usage();
+}

@@ -1,0 +1,125 @@
+namespace test_net_ethernet;
+
+import assert from "@std/testing/assert.mln";
+import { assert_eq } from "@std/testing/assert.mln";
+import { Bytes } from "@os/net/endian.mln";
+import ethernet from "@os/net/ethernet.mln";
+import { MacAddr, EthernetFrame, EthernetError } from "@os/net/ethernet.mln";
+import { Result } from "@std/core/result.mln";
+import net_frames from "frames.mln";
+
+/** Whether `ethernet.parse` turns `frame` down for `expected`. */
+bool refused(Bytes frame, EthernetError expected) {
+    return case ethernet.parse(frame) of {
+        Ok(_) -> false;
+        Err(error) -> error == expected;
+    };
+}
+
+/*@Test "a frame from Linux is taken apart" { step: 20000000; }*/
+void a_frame_from_linux_is_taken_apart() {
+    EthernetFrame arp = case ethernet.parse(net_frames.arp_request()) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the ARP request's frame is accepted"); return; });
+    };
+    MacAddr everyone = ethernet.broadcast();
+    MacAddr linux = net_frames.linux_mac();
+    assert.assert_true(arp.destination == everyone, "bytes 0..5: sent to everyone");
+    assert.assert_true(arp.destination.is_broadcast(), "which is_broadcast knows");
+    assert.assert_true(arp.source == linux, "bytes 6..11: from 52:54:00:12:34:56");
+    assert_eq<i32>(arp.ethertype, ethernet.TYPE_ARP, "bytes 12..13: 08 06, ARP");
+    assert_eq<i32>(arp.payload.len(), 46, "the payload is the rest of the 60 bytes");
+    assert_eq<i32>(arp.payload.be16(0), 1, "and begins at byte 14");
+
+    EthernetFrame ping = case ethernet.parse(net_frames.echo_request()) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the echo request's frame is accepted"); return; });
+    };
+    MacAddr a = net_frames.a_mac();
+    assert.assert_true(ping.destination == a, "sent to A, 02:00:00:00:00:01");
+    assert.assert_true(!ping.destination.is_broadcast(), "which is not broadcast");
+    assert.assert_true(ping.destination != linux, "nor the Linux host");
+    assert_eq<i32>(ping.ethertype, ethernet.TYPE_IPV4, "08 00, IPv4");
+    assert_eq<i32>(ping.payload.len(), 84, "the 84-byte IPv4 packet");
+}
+
+/*@Test "short frames and other EtherTypes are dropped" { step: 20000000; }*/
+void short_frames_and_other_ethertypes_are_dropped() {
+    Bytes frame = net_frames.echo_request();
+    i32 length = 0;
+    while (length < ethernet.HEADER_LEN) {
+        assert.assert_true(refused(frame.slice(0, length), EthernetError::TooShort),
+            "a frame shorter than 14 bytes is TooShort");
+        length++;
+    }
+    EthernetFrame bare = case ethernet.parse(frame.slice(0, ethernet.HEADER_LEN)) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "a frame that is just a header is accepted"); return; });
+    };
+    assert_eq<i32>(bare.payload.len(), 0, "with an empty payload");
+
+    Bytes changed = net_frames.copy(frame);
+    changed.put_be16(12, 0x86DD);
+    assert.assert_true(refused(changed, EthernetError::UnknownType), "IPv6 (86dd) is not spoken here");
+    changed.put_be16(12, 0x8100);
+    assert.assert_true(refused(changed, EthernetError::UnknownType), "nor is a VLAN tag (8100)");
+    changed.put_be16(12, 84);
+    assert.assert_true(refused(changed, EthernetError::UnknownType), "nor an 802.3 length");
+    changed.put_be16(12, 0x0801);
+    assert.assert_true(refused(changed, EthernetError::UnknownType), "nor a type next to IPv4's");
+}
+
+/*@Test "a header is written and a short frame padded" { step: 20000000; }*/
+void a_header_is_written_and_a_short_frame_padded() {
+    Bytes frame = net_frames.buffer(1518, 0xAA);
+    MacAddr linux = net_frames.linux_mac();
+    MacAddr a = net_frames.a_mac();
+    assert_eq<i32>(ethernet.write_header(frame, linux, a, ethernet.TYPE_ARP), ethernet.HEADER_LEN,
+        "a header is 14 bytes");
+    Bytes expected = net_frames.arp_reply();
+    assert.assert_true(net_frames.same(frame.slice(0, 14), expected.slice(0, 14)),
+        "destination, source, then the EtherType, as A's ARP reply has them");
+    assert_eq<i32>(frame.byte(14), 0xAA, "and nothing after the header is written");
+
+    // The ARP packet is 28 bytes: 42 in all, padded to 60.
+    assert_eq<i32>(ethernet.pad(frame, 42), ethernet.MIN_FRAME_LEN, "a 42-byte frame is sent as 60 bytes");
+    i32 i = 42;
+    while (i < 60) {
+        assert_eq<i32>(frame.byte(i), 0, "the padding is zero");
+        i++;
+    }
+    assert_eq<i32>(frame.byte(60), 0xAA, "and stops at 60");
+    assert_eq<i32>(ethernet.pad(frame, 98), 98, "a frame of 60 bytes or more is sent as it is");
+    assert_eq<i32>(ethernet.pad(frame, 60), 60, "60 exactly needs no padding");
+
+    Bytes small = net_frames.buffer(13, 0xAA);
+    assert_eq<i32>(ethernet.write_header(small, linux, a, ethernet.TYPE_ARP), 0, "a header does not fit in 13 bytes");
+    assert_eq<i32>(small.byte(0), 0xAA, "and nothing is written");
+    Bytes fifty = net_frames.buffer(50, 0xAA);
+    assert_eq<i32>(ethernet.pad(fifty, 42), 42, "a buffer under 60 bytes cannot be padded");
+    assert_eq<i32>(fifty.byte(42), 0xAA, "and is left alone");
+}
+
+/*@Test "MAC addresses are built, compared and copied" { step: 20000000; }*/
+void mac_addresses_are_built_compared_and_copied() {
+    MacAddr a = ethernet.mac(2, 0, 0, 0, 0, 1);
+    MacAddr same = net_frames.a_mac();
+    MacAddr b = ethernet.mac(2, 0, 0, 0, 0, 2);
+    assert.assert_true(a == same, "two addresses with the same six bytes are equal");
+    assert.assert_true(a != b, "and differ when one byte does");
+    assert_eq<i32>(a.octets[0], 2, "mac(2, ...) puts 2 first");
+    MacAddr everyone = ethernet.broadcast();
+    assert.assert_true(everyone.is_broadcast(), "ff:ff:ff:ff:ff:ff is broadcast");
+    MacAddr almost = ethernet.mac(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE);
+    assert.assert_true(!almost.is_broadcast(), "and only that");
+
+    Bytes buffer = net_frames.buffer(8, 0);
+    ethernet.write_mac(buffer, 1, a);
+    assert_eq<i32>(buffer.byte(1), 0x02, "an address is written first byte first");
+    assert_eq<i32>(buffer.byte(6), 0x01, "to its sixth byte");
+    assert_eq<i32>(buffer.byte(7), 0, "and no further");
+    MacAddr back = ethernet.read_mac(buffer, 1);
+    assert.assert_true(back == a, "and reads back the same");
+    MacAddr cut = ethernet.read_mac(buffer, 4);
+    assert_eq<i32>(cut.octets[3], 0, "bytes past the view read as 0");
+}

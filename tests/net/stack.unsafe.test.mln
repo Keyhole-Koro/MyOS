@@ -1,0 +1,211 @@
+namespace test_net_stack;
+
+import assert from "@std/testing/assert.mln";
+import { assert_eq } from "@std/testing/assert.mln";
+import mock from "../../../../toolchain/MyLangTestKit/runtime/facade.mln";
+import net_device from "@kernel/io/net.mln";
+import net from "@os/net/net.mln";
+import endian from "@os/net/endian.mln";
+import { Bytes } from "@os/net/endian.mln";
+import ipv4 from "@os/net/ipv4.mln";
+import { Pid } from "@contracts/process/control.contract.mln";
+import { NetError, NetInfo, PingReply, UdpReceived } from "@contracts/myos/net-args.contract.mln";
+import { Result } from "@std/core/result.mln";
+import net_frames from "frames.mln";
+
+// The stack's services (net.mln) with the card replaced: read_mac gives the
+// address the card would, and every frame the stack sends lands in g_sent.
+// No frame is received here; the services' own rules are what is tested:
+// bringing the interface up, which addresses can be reached, the slots for
+// pings, for packets waiting for an address and for UDP ports, and who may
+// use a port. Each test puts the card in place with its own mock.of lines:
+// mytest finds a test's mock targets in the test function's body.
+
+u8 g_card_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+u8 g_sent[1518];
+i32 g_sent_len = 0;
+i32 g_sent_count = 0;
+u8 g_data[600];
+u8 g_received[512];
+
+/** net_device.read_mac: the fake card's address. */
+void fake_read_mac(u8 *out) {
+    i32 i = 0;
+    while (i < 6) {
+        out[i] = g_card_mac[i];
+        i++;
+    }
+}
+
+/** net_device.send: keeps the frame. */
+bool fake_send(i32 addr, i32 len) {
+    u8 *frame = (u8 *)addr;
+    i32 i = 0;
+    while (i < len) {
+        g_sent[i] = frame[i];
+        i++;
+    }
+    g_sent_len = len;
+    g_sent_count++;
+    return true;
+}
+
+/** The last frame sent. */
+Bytes last_sent() { return endian.view((i32)(&g_sent[0]), g_sent_len); }
+
+/** `n` bytes of datagram data. */
+Bytes data(i32 n) { return endian.view((i32)(&g_data[0]), n); }
+
+/** Whether a NET_* answer is this error. */
+bool failed_with<T>(Result<T, NetError> result, NetError expected) {
+    return case result of {
+        Ok(_) -> false;
+        Err(error) -> error == expected;
+    };
+}
+
+/** The 10.0.0.x address. */
+i32 host(i32 x) { return ipv4.address(10, 0, 0, x); }
+
+/*@Test "the interface is 10.0.0.N, N the last byte of the card's MAC" { step: 40000000; }*/
+void the_interface_is_named_after_the_mac() {
+    mock.of(net_device.read_mac).when(mock.any()).call(fake_read_mac);
+    assert.assert_true(failed_with<NetInfo>(net.info(), NetError::NoNetwork), "before init there is no network");
+    assert.assert_true(net.init(), "02:00:00:00:00:01 names a host");
+    NetInfo info = case net.info() of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the interface is up"); return; });
+    };
+    assert_eq<i32>(info.address, host(1), "its address is 10.0.0.1");
+    assert_eq<i32>(info.prefix_length, 24, "on 10.0.0.0/24");
+    assert_eq<i32>((i32)info.mac[0], 0x02, "the MAC's first byte");
+    assert_eq<i32>((i32)info.mac[5], 0x01, "and its last");
+    assert_eq<i32>(info.counters.rx_frames + info.counters.tx_frames, 0, "nothing counted yet");
+}
+
+/*@Test "a MAC ending in 0 or 255 names no host: no network" { step: 40000000; }*/
+void a_mac_ending_in_0_names_no_host() {
+    mock.of(net_device.read_mac).when(mock.any()).call(fake_read_mac);
+    g_card_mac[5] = (u8)0xFF;
+    assert.assert_false(net.init(), "10.0.0.255 is the network's broadcast");
+    g_card_mac[5] = (u8)0;
+    assert.assert_false(net.init(), "10.0.0.0 is the network itself");
+    assert.assert_true(failed_with<NetInfo>(net.info(), NetError::NoNetwork), "so there is no network");
+    assert.assert_true(failed_with<_>(net.ping(Pid(7), host(2), 1), NetError::NoNetwork), "and no ping");
+    assert.assert_true(failed_with<i32>(net.udp_bind(Pid(7), 7), NetError::NoNetwork), "and no port");
+}
+
+/*@Test "a stack whose thread could not start goes down: no network" { step: 40000000; }*/
+void a_stack_without_its_thread_is_down() {
+    mock.of(net_device.read_mac).when(mock.any()).call(fake_read_mac);
+    mock.of(net_device.send).when(mock.any(), mock.any()).call(fake_send);
+    assert.assert_true(net.init(), "the interface comes up");
+    assert.assert_true(net.info().is_ok(), "and answers");
+    // What boot does when the thread cannot be spawned: nothing would ever
+    // answer ARP or end a wait, so every service says there is no network.
+    net.down();
+    Pid owner = Pid(7);
+    assert.assert_true(failed_with<NetInfo>(net.info(), NetError::NoNetwork), "ip: no network");
+    assert.assert_true(failed_with<_>(net.ping(owner, host(2), 1), NetError::NoNetwork), "ping: no network");
+    assert.assert_true(failed_with<PingReply>(net.ping_result(owner, 1), NetError::NoNetwork),
+        "nor a ping's answer to wait for");
+    assert.assert_true(failed_with<i32>(net.udp_bind(owner, 7), NetError::NoNetwork), "udp: no port");
+    Bytes into = endian.view((i32)(&g_received[0]), 512);
+    assert.assert_true(failed_with<UdpReceived>(net.udp_recv(owner, 7, 0, into), NetError::NoNetwork),
+        "and nothing to receive");
+    assert_eq<i32>(g_sent_count, 0, "nothing was sent");
+}
+
+/*@Test "a ping to an address not yet known asks for it, once per address" { step: 80000000; }*/
+void a_ping_asks_for_the_address_first() {
+    mock.of(net_device.read_mac).when(mock.any()).call(fake_read_mac);
+    mock.of(net_device.send).when(mock.any(), mock.any()).call(fake_send);
+    assert.assert_true(net.init(), "the interface comes up");
+    Pid owner = Pid(7);
+    assert.assert_true(net.ping(owner, host(2), 1).is_ok(), "the ping is taken");
+    assert_eq<i32>(g_sent_count, 1, "one frame went out");
+    assert.assert_true(net_frames.same(last_sent(), net_frames.arp_ask()),
+        "who has 10.0.0.2? tell 10.0.0.1: the ARP request, byte for byte");
+    assert.assert_true(failed_with<PingReply>(net.ping_result(owner, 1), NetError::Pending),
+        "no reply yet: Pending");
+    assert.assert_true(failed_with<PingReply>(net.ping_result(owner, 2), NetError::BadArgs),
+        "no ping has sequence 2");
+    assert.assert_true(failed_with<PingReply>(net.ping_result(Pid(8), 1), NetError::BadArgs),
+        "nor has another process a ping 1");
+
+    assert.assert_true(net.ping(owner, host(2), 2).is_ok(), "a second ping to the same address");
+    assert_eq<i32>(g_sent_count, 1, "waits with the first request: none is sent again");
+
+    assert.assert_true(failed_with<_>(net.ping(owner, host(1), 3), NetError::Unreachable),
+        "this machine is not reachable: no loopback");
+    assert.assert_true(failed_with<_>(net.ping(owner, host(255), 3), NetError::Unreachable),
+        "nor the network's broadcast");
+    assert.assert_true(failed_with<_>(net.ping(owner, host(0), 3), NetError::Unreachable),
+        "nor the network's own address");
+    assert.assert_true(failed_with<_>(net.ping(owner, ipv4.address(192, 168, 0, 1), 3), NetError::Unreachable),
+        "nor another network: there is no router");
+    assert.assert_true(failed_with<_>(net.ping(owner, host(2), 65536), NetError::BadArgs),
+        "a sequence number has 16 bits");
+    assert_eq<i32>(g_sent_count, 1, "none of those sent anything");
+
+    // Four addresses can wait for an answer at once.
+    assert.assert_true(net.ping(owner, host(3), 4).is_ok(), "10.0.0.3 waits");
+    assert.assert_true(net.ping(owner, host(4), 5).is_ok(), "10.0.0.4 waits");
+    assert.assert_true(net.ping(owner, host(5), 6).is_ok(), "10.0.0.5 waits");
+    assert_eq<i32>(g_sent_count, 4, "each new address is asked for");
+    assert.assert_true(failed_with<_>(net.ping(owner, host(6), 7), NetError::NoSlot),
+        "a fifth address finds no slot to wait in");
+    assert.assert_true(failed_with<PingReply>(net.ping_result(owner, 7), NetError::BadArgs),
+        "and that ping is not kept");
+
+    net.process_gone(owner);
+    assert.assert_true(failed_with<PingReply>(net.ping_result(owner, 1), NetError::BadArgs),
+        "a process that ended has no pings left");
+}
+
+/*@Test "UDP ports belong to the process that took them" { step: 80000000; }*/
+void udp_ports_belong_to_their_process() {
+    mock.of(net_device.read_mac).when(mock.any()).call(fake_read_mac);
+    mock.of(net_device.send).when(mock.any(), mock.any()).call(fake_send);
+    assert.assert_true(net.init(), "the interface comes up");
+    Pid first = Pid(5);
+    Pid second = Pid(6);
+    assert_eq<i32>(net.udp_bind(first, 7).unwrap_or(0), 7, "port 7 is taken");
+    assert.assert_true(failed_with<i32>(net.udp_bind(second, 7), NetError::PortInUse), "and in use");
+    assert_eq<i32>(net.udp_bind(first, 0).unwrap_or(0), 49152, "port 0 takes the first ephemeral port");
+    assert_eq<i32>(net.udp_bind(first, 0).unwrap_or(0), 49153, "then the next");
+    assert.assert_true(failed_with<i32>(net.udp_bind(first, 65536), NetError::BadArgs), "a port has 16 bits");
+
+    assert.assert_true(failed_with<_>(net.udp_send(second, 7, host(2), 9, data(5)), NetError::NoPort),
+        "another process cannot send from port 7");
+    assert.assert_true(failed_with<_>(net.udp_send(first, 7, host(2), 0, data(5)), NetError::BadArgs),
+        "nor to port 0");
+    assert.assert_true(failed_with<_>(net.udp_send(first, 7, host(2), 9, data(513)), NetError::TooLong),
+        "513 bytes are more than a datagram carries here");
+    assert.assert_true(failed_with<_>(net.udp_send(first, 7, host(1), 9, data(5)), NetError::Unreachable),
+        "this machine is not reachable");
+    assert_eq<i32>(g_sent_count, 0, "nothing was sent");
+    assert.assert_true(net.udp_send(first, 7, host(2), 9, data(5)).is_ok(), "a datagram to 10.0.0.2 is taken");
+    assert_eq<i32>(g_sent_count, 1, "and waits for the address: the ARP request went out");
+
+    Bytes into = endian.view((i32)(&g_received[0]), 512);
+    assert.assert_true(failed_with<UdpReceived>(net.udp_recv(first, 7, 0, into), NetError::Pending),
+        "nothing received yet: Pending");
+    assert.assert_true(failed_with<UdpReceived>(net.udp_recv(second, 7, 0, into), NetError::NoPort),
+        "another process cannot receive on port 7");
+
+    net.udp_close(second, 7);
+    assert.assert_true(failed_with<i32>(net.udp_bind(second, 7), NetError::PortInUse),
+        "nor close it: it is still in use");
+    i32 i = 0;
+    while (i < 5) {
+        assert.assert_true(net.udp_bind(second, 100 + i).is_ok(), "eight ports in all");
+        i++;
+    }
+    assert.assert_true(failed_with<i32>(net.udp_bind(second, 200), NetError::NoSlot), "a ninth finds no slot");
+
+    net.process_gone(first);
+    assert_eq<i32>(net.udp_bind(second, 7).unwrap_or(0), 7, "the ports of a process that ended are free again");
+    net.udp_close(second, 7);
+    assert_eq<i32>(net.udp_bind(second, 7).unwrap_or(0), 7, "and a port its holder closed");
+}

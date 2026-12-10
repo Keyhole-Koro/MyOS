@@ -1,0 +1,185 @@
+namespace test_net_arp;
+
+import assert from "@std/testing/assert.mln";
+import { assert_eq } from "@std/testing/assert.mln";
+import { Bytes } from "@os/net/endian.mln";
+import ethernet from "@os/net/ethernet.mln";
+import { MacAddr } from "@os/net/ethernet.mln";
+import arp from "@os/net/arp.mln";
+import { ArpPacket, ArpError, ArpOp, ArpCache } from "@os/net/arp.mln";
+import ipv4 from "@os/net/ipv4.mln";
+import { Result } from "@std/core/result.mln";
+import { Option } from "@std/core/option.mln";
+import net_frames from "frames.mln";
+
+/** Whether `arp.parse` turns `packet` down for `expected`. */
+bool refused(Bytes packet, ArpError expected) {
+    return case arp.parse(packet) of {
+        Ok(_) -> false;
+        Err(error) -> error == expected;
+    };
+}
+
+/** The ARP packet in the Linux host's request: bytes 14..59 of its frame. */
+Bytes linux_request() {
+    return net_frames.arp_request().from(ethernet.HEADER_LEN);
+}
+
+/** Whether the cache holds `ip` with the MAC address `expected`. */
+bool holds(ArpCache cache, i32 ip, MacAddr expected) {
+    return case cache.lookup(ip) of {
+        Some(found) -> ({ MacAddr got = found; yield got == expected; });
+        None -> false;
+    };
+}
+
+/** Whether the cache has no entry for `ip`. */
+bool lacks(ArpCache cache, i32 ip) {
+    return case cache.lookup(ip) of {
+        Some(_) -> false;
+        None -> true;
+    };
+}
+
+/*@Test "a request from Linux is read" { step: 20000000; }*/
+void a_request_from_linux_is_read() {
+    ArpPacket request = case arp.parse(linux_request()) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the Linux host's request is accepted"); return; });
+    };
+    MacAddr linux = net_frames.linux_mac();
+    MacAddr unknown = MacAddr {};
+    assert.assert_true(request.op == ArpOp::Request, "bytes 6..7: 1, a request");
+    assert.assert_true(request.sha == linux, "bytes 8..13: the asker's MAC address");
+    assert_eq<i32>(request.spa, net_frames.linux_ip(), "bytes 14..17: the asker, 10.0.0.2");
+    assert.assert_true(request.tha == unknown, "bytes 18..23: zero, the address asked for");
+    assert_eq<i32>(request.tpa, net_frames.a_ip(), "bytes 24..27: who is asked about, 10.0.0.1");
+
+    ArpPacket reply = case arp.parse(net_frames.arp_reply().from(ethernet.HEADER_LEN)) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "A's reply is accepted"); return; });
+    };
+    MacAddr a = net_frames.a_mac();
+    assert.assert_true(reply.op == ArpOp::Reply, "a reply's operation is 2");
+    assert.assert_true(reply.sha == a, "and it carries the answer in sha");
+    assert_eq<i32>(reply.spa, net_frames.a_ip(), "for spa");
+}
+
+/*@Test "the reply and A's own request are built byte for byte" { step: 20000000; }*/
+void the_reply_and_as_own_request_are_built_byte_for_byte() {
+    ArpPacket request = case arp.parse(linux_request()) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the Linux host's request is accepted"); return; });
+    };
+    MacAddr a = net_frames.a_mac();
+    Bytes frame = net_frames.buffer(1518, 0xAA);
+    i32 length = ethernet.write_header(frame, request.sha, a, ethernet.TYPE_ARP);
+    assert_eq<i32>(arp.write_reply(frame.from(length), a, net_frames.a_ip(), request), arp.PACKET_LEN,
+        "a reply is 28 bytes");
+    length = ethernet.pad(frame, length + arp.PACKET_LEN);
+    assert.assert_true(net_frames.same(frame.slice(0, length), net_frames.arp_reply()),
+        "A's reply, padded to 60 bytes, is what Linux expects");
+
+    frame = net_frames.buffer(1518, 0xAA);
+    MacAddr everyone = ethernet.broadcast();
+    length = ethernet.write_header(frame, everyone, a, ethernet.TYPE_ARP);
+    assert_eq<i32>(arp.write_request(frame.from(length), a, net_frames.a_ip(), net_frames.linux_ip()),
+        arp.PACKET_LEN, "a request is 28 bytes");
+    length = ethernet.pad(frame, length + arp.PACKET_LEN);
+    assert.assert_true(net_frames.same(frame.slice(0, length), net_frames.arp_ask()),
+        "A's own request for 10.0.0.2 goes to everyone with a zero target address");
+
+    Bytes small = net_frames.buffer(27, 0xAA);
+    assert_eq<i32>(arp.write_request(small, a, net_frames.a_ip(), net_frames.linux_ip()), 0,
+        "a packet does not fit in 27 bytes");
+    assert_eq<i32>(arp.write_reply(small, a, net_frames.a_ip(), request), 0, "a reply neither");
+    assert_eq<i32>(small.byte(0), 0xAA, "and nothing is written");
+}
+
+/*@Test "malformed ARP packets are dropped" { step: 20000000; }*/
+void malformed_arp_packets_are_dropped() {
+    Bytes packet = linux_request();
+    i32 length = 0;
+    while (length < arp.PACKET_LEN) {
+        assert.assert_true(refused(packet.slice(0, length), ArpError::TooShort),
+            "a packet cut short anywhere before byte 28 is TooShort");
+        length++;
+    }
+    assert.assert_true(case arp.parse(packet.slice(0, arp.PACKET_LEN)) of { Ok(_) -> true; Err(_) -> false; },
+        "28 bytes without the padding are a whole packet");
+
+    Bytes changed = net_frames.copy(packet);
+    changed.put_be16(0, 6);
+    assert.assert_true(refused(changed, ArpError::Unsupported), "hardware type 6 (IEEE 802) is not Ethernet");
+    changed = net_frames.copy(packet);
+    changed.put_be16(2, 0x86DD);
+    assert.assert_true(refused(changed, ArpError::Unsupported), "protocol type 86dd is not IPv4");
+    changed = net_frames.copy(packet);
+    changed.put_byte(4, 8);
+    assert.assert_true(refused(changed, ArpError::Unsupported), "hardware address length 8 is not a MAC address");
+    changed = net_frames.copy(packet);
+    changed.put_byte(5, 16);
+    assert.assert_true(refused(changed, ArpError::Unsupported), "protocol address length 16 is not IPv4's");
+    changed = net_frames.copy(packet);
+    changed.put_be16(6, 0);
+    assert.assert_true(refused(changed, ArpError::UnknownOperation), "operation 0 is neither request nor reply");
+    changed.put_be16(6, 3);
+    assert.assert_true(refused(changed, ArpError::UnknownOperation), "nor is 3 (a RARP request)");
+    changed.put_be16(6, 0x0101);
+    assert.assert_true(refused(changed, ArpError::UnknownOperation), "nor 0101, whose low byte is a request");
+}
+
+/*@Test "the cache keeps eight addresses and replaces the oldest" { step: 20000000; }*/
+void the_cache_keeps_eight_addresses_and_replaces_the_oldest() {
+    ArpCache cache = ArpCache {};
+    MacAddr linux = net_frames.linux_mac();
+    assert.assert_true(lacks(cache, net_frames.linux_ip()), "a new cache is empty");
+    cache.insert(net_frames.linux_ip(), linux, 100);
+    assert.assert_true(holds(cache, net_frames.linux_ip(), linux), "an inserted address is found");
+    assert.assert_true(lacks(cache, net_frames.a_ip()), "and no other");
+
+    MacAddr moved = ethernet.mac(2, 0, 0, 0, 0, 0x22);
+    cache.insert(net_frames.linux_ip(), moved, 101);
+    assert.assert_true(holds(cache, net_frames.linux_ip(), moved), "inserting it again brings its MAC address up to date");
+
+    // Seven more fill the cache: 10.0.0.2 (time 101), then 10.0.0.10..16 (times 110..116).
+    i32 i = 0;
+    while (i < 7) {
+        cache.insert(ipv4.address(10, 0, 0, 10 + i), ethernet.mac(2, 0, 0, 0, 1, i), 110 + i);
+        i++;
+    }
+    assert.assert_true(holds(cache, net_frames.linux_ip(), moved), "the update took no second entry");
+    i = 0;
+    while (i < 7) {
+        assert.assert_true(holds(cache, ipv4.address(10, 0, 0, 10 + i), ethernet.mac(2, 0, 0, 0, 1, i)),
+            "all eight are held");
+        i++;
+    }
+    // Learning 10.0.0.10 again makes it the newest, so 10.0.0.2 is now the oldest.
+    cache.insert(ipv4.address(10, 0, 0, 10), ethernet.mac(2, 0, 0, 0, 1, 0), 120);
+    cache.insert(ipv4.address(10, 0, 0, 30), ethernet.mac(2, 0, 0, 0, 3, 0), 121);
+    assert.assert_true(lacks(cache, net_frames.linux_ip()), "a ninth address replaces the oldest");
+    assert.assert_true(holds(cache, ipv4.address(10, 0, 0, 30), ethernet.mac(2, 0, 0, 0, 3, 0)), "and is held");
+    assert.assert_true(holds(cache, ipv4.address(10, 0, 0, 10), ethernet.mac(2, 0, 0, 0, 1, 0)),
+        "an address learned again is not the oldest");
+    cache.insert(ipv4.address(10, 0, 0, 31), ethernet.mac(2, 0, 0, 0, 3, 1), 122);
+    assert.assert_true(lacks(cache, ipv4.address(10, 0, 0, 11)), "the next ninth replaces the next oldest");
+}
+
+/*@Test "the cache tells the oldest entry across a wrapped clock" { step: 20000000; }*/
+void the_cache_tells_the_oldest_entry_across_a_wrapped_clock() {
+    ArpCache cache = ArpCache {};
+    // Times run up to the top of i32 and on past it, where they turn negative.
+    i32 start = 2147483647 - 3;
+    i32 i = 0;
+    while (i < 8) {
+        cache.insert(ipv4.address(10, 0, 1, i), ethernet.mac(2, 0, 0, 0, 2, i), start + i);
+        i++;
+    }
+    // start + 7 has wrapped below zero; the oldest is still the first.
+    cache.insert(ipv4.address(10, 0, 1, 99), ethernet.mac(2, 0, 0, 0, 2, 99), start + 9);
+    assert.assert_true(lacks(cache, ipv4.address(10, 0, 1, 0)), "the entry from before the wrap is the oldest");
+    assert.assert_true(holds(cache, ipv4.address(10, 0, 1, 7), ethernet.mac(2, 0, 0, 0, 2, 7)),
+        "an entry from after the wrap is kept");
+    assert.assert_true(holds(cache, ipv4.address(10, 0, 1, 99), ethernet.mac(2, 0, 0, 0, 2, 99)), "and the new one held");
+}

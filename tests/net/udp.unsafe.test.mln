@@ -1,0 +1,174 @@
+namespace test_net_udp;
+
+import assert from "@std/testing/assert.mln";
+import { assert_eq } from "@std/testing/assert.mln";
+import endian from "@os/net/endian.mln";
+import { Bytes } from "@os/net/endian.mln";
+import checksum from "@os/net/checksum.mln";
+import ethernet from "@os/net/ethernet.mln";
+import { EthernetFrame } from "@os/net/ethernet.mln";
+import ipv4 from "@os/net/ipv4.mln";
+import { Ipv4Packet } from "@os/net/ipv4.mln";
+import udp from "@os/net/udp.mln";
+import { UdpDatagram, UdpError } from "@os/net/udp.mln";
+import { Result } from "@std/core/result.mln";
+import net_frames from "frames.mln";
+
+u8 g_word[2];
+
+/** Whether `udp.parse` turns `datagram` from the Linux host to A down for `expected`. */
+bool refused(Bytes datagram, UdpError expected) {
+    return case udp.parse(datagram, net_frames.linux_ip(), net_frames.a_ip()) of {
+        Ok(_) -> false;
+        Err(error) -> error == expected;
+    };
+}
+
+/** Whether `udp.parse` accepts `datagram` from the Linux host to A. */
+bool accepted(Bytes datagram) {
+    return case udp.parse(datagram, net_frames.linux_ip(), net_frames.a_ip()) of {
+        Ok(_) -> true;
+        Err(_) -> false;
+    };
+}
+
+/**
+ * A copy of the datagram in the Linux host's frame (bytes 34..47, cut to
+ * the IPv4 packet's Total Length), which a test may change.
+ */
+Bytes datagram_copy() {
+    return net_frames.copy(net_frames.udp_hello()).slice(34, 48);
+}
+
+/*@Test "a datagram from Linux is answered byte for byte" { step: 20000000; }*/
+void a_datagram_from_linux_is_answered_byte_for_byte() {
+    EthernetFrame link = case ethernet.parse(net_frames.udp_hello()) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the frame is accepted"); return; });
+    };
+    Ipv4Packet packet = case ipv4.parse(link.payload) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the packet is accepted"); return; });
+    };
+    UdpDatagram hello = case udp.parse(packet.payload, packet.source, packet.destination) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the datagram is accepted"); return; });
+    };
+    assert_eq<i32>(hello.source_port, 41234, "bytes 0..1: from port 41234");
+    assert_eq<i32>(hello.destination_port, 7, "bytes 2..3: to port 7");
+    assert_eq<i32>(hello.length, 14, "bytes 4..5: Length 14");
+    assert_eq<i32>(hello.data.len(), 6, "six bytes of data");
+    assert_eq<i32>(hello.data.byte(0), 0x68, "beginning with h");
+    assert_eq<i32>(hello.data.byte(5), 0x0A, "ending with a newline, before the frame's padding");
+
+    // Echo the data back from port 7, as `udp listen 7` does.
+    Bytes frame = net_frames.buffer(1518, 0xAA);
+    i32 length = ethernet.write_header(frame, link.source, net_frames.a_mac(), ethernet.TYPE_IPV4);
+    i32 datagram_length = udp.HEADER_LEN + hello.data.len();
+    length = length + ipv4.write_header(frame.from(length), packet.destination, packet.source,
+                                        ipv4.PROTOCOL_UDP, datagram_length, 2);
+    assert_eq<i32>(udp.write(frame.from(length), packet.destination, packet.source,
+                             hello.destination_port, hello.source_port, hello.data), datagram_length,
+        "the answer is as long as the datagram");
+    length = ethernet.pad(frame, length + datagram_length);
+    assert.assert_true(net_frames.same(frame.slice(0, length), net_frames.udp_reply()),
+        "A's answer, padded to 60 bytes, is what Linux expects, byte for byte");
+
+    UdpDatagram back = case udp.parse(frame.slice(34, 34 + datagram_length), net_frames.a_ip(), net_frames.linux_ip()) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "the answer reads back"); return; });
+    };
+    assert_eq<i32>(back.destination_port, 41234, "to the port the datagram came from");
+    assert.assert_true(net_frames.same(back.data, hello.data), "with the same data");
+
+    Bytes small = net_frames.buffer(13, 0xAA);
+    assert_eq<i32>(udp.write(small, 1, 2, 3, 4, hello.data), 0, "14 bytes do not fit in 13");
+    assert_eq<i32>(small.byte(0), 0xAA, "and nothing is written");
+}
+
+/*@Test "a checksum that works out as 0 is sent as ffff" { step: 20000000; }*/
+void a_checksum_that_works_out_as_0_is_sent_as_ffff() {
+    // A datagram with two bytes of data, chosen to make the checksum 0.
+    Bytes word = endian.view((i32)&g_word[0], g_word.length);
+    Bytes datagram = net_frames.buffer(10, 0);
+    i32 source = net_frames.a_ip();
+    i32 destination = net_frames.linux_ip();
+    word.put_be16(0, 0);
+    udp.write(datagram, source, destination, 7, 41234, word);
+    datagram.put_be16(6, 0);
+    i32 sum = checksum.add(checksum.pseudo_header(source, destination, ipv4.PROTOCOL_UDP, 10), datagram);
+    // The data word makes the sum ffff, so its flipped bits, the checksum, are 0.
+    word.put_be16(0, 0xFFFF - sum);
+    assert_eq<i32>(udp.write(datagram, source, destination, 7, 41234, word), 10, "the datagram is 10 bytes");
+    assert_eq<i32>(datagram.be16(6), 0xFFFF, "its checksum is sent as ffff, since 0 means none");
+    assert.assert_true(case udp.parse(datagram, source, destination) of { Ok(_) -> true; Err(_) -> false; },
+        "and the receiver accepts ffff");
+}
+
+/*@Test "malformed datagrams are dropped" { step: 20000000; }*/
+void malformed_datagrams_are_dropped() {
+    Bytes datagram = net_frames.udp_hello().slice(34, 48);
+    i32 length = 0;
+    while (length < udp.HEADER_LEN) {
+        assert.assert_true(refused(datagram.slice(0, length), UdpError::TooShort),
+            "a datagram cut short in its header is TooShort");
+        length++;
+    }
+    while (length < datagram.len()) {
+        assert.assert_true(refused(datagram.slice(0, length), UdpError::BadLength),
+            "a datagram that lost some of its data no longer matches its Length");
+        length++;
+    }
+
+    Bytes changed = datagram_copy();
+    changed.put_be16(4, 7);
+    assert.assert_true(refused(changed, UdpError::BadLength), "Length 7 is shorter than the header");
+    changed.put_be16(4, 15);
+    assert.assert_true(refused(changed, UdpError::BadLength), "Length 15 is more than the 14 bytes received");
+    changed.put_be16(4, 0);
+    assert.assert_true(refused(changed, UdpError::BadLength), "Length 0 neither");
+
+    changed = datagram_copy();
+    changed.put_byte(9, 0x45);
+    assert.assert_true(refused(changed, UdpError::BadChecksum), "a changed data byte fails the checksum");
+    changed = datagram_copy();
+    changed.put_be16(2, 9);
+    assert.assert_true(refused(changed, UdpError::BadChecksum), "so does a changed port");
+    changed = datagram_copy();
+    assert.assert_true(case udp.parse(changed, net_frames.linux_ip(), ipv4.address(10, 0, 0, 3)) of {
+        Ok(_) -> false;
+        Err(error) -> error == UdpError::BadChecksum;
+    }, "and a datagram that reached the wrong address, by its pseudo-header");
+
+    changed = datagram_copy();
+    changed.put_byte(9, 0x45);
+    changed.put_be16(6, 0);
+    assert.assert_true(accepted(changed), "a datagram without a checksum (0) is taken as it is");
+
+    // A Length shorter than the packet: the bytes after it are not data.
+    changed = datagram_copy();
+    changed.put_be16(4, 13);
+    changed.put_be16(6, 0);
+    UdpDatagram shorter = case udp.parse(changed, net_frames.linux_ip(), net_frames.a_ip()) of {
+        Ok(value) -> value;
+        Err(_) -> ({ assert.assert_true(false, "a Length within the packet is accepted"); return; });
+    };
+    assert_eq<i32>(shorter.data.len(), 5, "and its data stops at Length");
+}
+
+/*@Test "the largest datagram fills one frame" { step: 20000000; }*/
+void the_largest_datagram_fills_one_frame() {
+    Bytes data = net_frames.copy(net_frames.buffer(1473, 0x61));
+    // A frame buffer as the send path keeps one: the header and an MTU of payload.
+    Bytes frame = net_frames.buffer(ethernet.HEADER_LEN + ethernet.MTU, 0xAA);
+    Bytes packet = frame.from(ethernet.HEADER_LEN);
+    Bytes datagram = packet.from(ipv4.HEADER_LEN);
+    i32 most = ethernet.MTU - ipv4.HEADER_LEN - udp.HEADER_LEN;
+    assert_eq<i32>(most, 1472, "1500 bytes less the IPv4 and UDP headers");
+    assert_eq<i32>(udp.write(datagram, 1, 2, 3, 4, data.slice(0, most)), 1480, "1472 bytes of data fit");
+    assert_eq<i32>(ipv4.write_header(packet, 1, 2, ipv4.PROTOCOL_UDP, 1480, 5), ipv4.HEADER_LEN,
+        "in a 1500-byte packet");
+    assert_eq<i32>(frame.byte(frame.len() - 1), 0x61, "up to the frame's last byte");
+    assert_eq<i32>(udp.write(datagram, 1, 2, 3, 4, data), 0, "1473 bytes do not fit");
+    assert_eq<i32>(ipv4.write_header(packet, 1, 2, ipv4.PROTOCOL_UDP, 1481, 5), 0, "nor does a 1501-byte packet");
+}

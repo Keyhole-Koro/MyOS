@@ -1,0 +1,119 @@
+namespace app;
+
+import ulib from "../lib/ulib.mln";
+import net from "@std/hosted/net.mln";
+import process from "@std/hosted/process.mln";
+import { Result } from "@std/core/result.mln";
+import { Option } from "@std/core/option.mln";
+import { Text } from "@std/text/text.mln";
+import str from "@std/text/str.mln";
+import { NetError, NetInfo, NetCounters } from "@contracts/myos/net-args.contract.mln";
+
+// ip: the machine's network interface, eth0: its MAC and IPv4 address and how
+// many frames went each way.
+//
+//     eth0: mac 02:00:00:00:00:01 inet 10.0.0.1/24
+//     rx 12 frames, tx 9 frames, dropped 0
+//
+// `ip -s` adds what the stack counted by protocol, and why it dropped frames.
+// Frames meant for another host (an ARP request for another address, say)
+// are not counted as dropped: they are the link's ordinary traffic. `ip -s`
+// shows them as "not for us".
+
+/**
+ * Frames that were bad, had nowhere to go, or were lost before the stack saw
+ * them: every drop but those meant for another host. The card's overruns are
+ * reports, each of which can stand for several frames, so this is the least
+ * that was lost.
+ * @param counters What the stack counted.
+ */
+i32 dropped(NetCounters counters) {
+    return counters.short_frames + counters.bad_checksum + counters.unsupported
+        + counters.no_port + counters.queue_full + counters.card_overruns;
+}
+
+/**
+ * Prints a number and the words after it.
+ * @param count The number.
+ * @param what The words, such as " frames".
+ */
+void count_of(i32 count, str what) {
+    ulib.print_i32(count);
+    ulib.print(what);
+}
+
+/**
+ * Prints the counters `ip -s` adds.
+ * @param counters What the stack counted.
+ */
+void details(NetCounters counters) {
+    ulib.print("arp in ");
+    count_of(counters.arp_in, ", out ");
+    count_of(counters.arp_out, "; icmp in ");
+    count_of(counters.icmp_in, ", out ");
+    count_of(counters.icmp_out, "; udp in ");
+    count_of(counters.udp_in, ", out ");
+    count_of(counters.udp_out, "");
+    ulib.println("");
+    ulib.print("dropped: ");
+    count_of(counters.short_frames, " short, ");
+    count_of(counters.bad_checksum, " bad checksum, ");
+    count_of(counters.not_for_us, " not for us, ");
+    count_of(counters.unsupported, " unsupported, ");
+    count_of(counters.no_port, " no port, ");
+    count_of(counters.queue_full, " queue full, ");
+    count_of(counters.card_overruns, " card overruns");
+    ulib.println("");
+}
+
+/**
+ * The text without the spaces around it: sh passes what follows the
+ * program's name, trailing spaces and all.
+ * @param text The arguments.
+ */
+str trimmed(str text) {
+    i32 start = 0;
+    i32 end = text.length;
+    while (start < end && text.byte(start) == ' ') { start++; }
+    while (end > start && text.byte(end - 1) == ' ') { end--; }
+    Option<str> view = text.slice(start, end);
+    return case view of { Some(found) -> found; None -> ""; };
+}
+
+/**
+ * Prints the interface.
+ * @return 0, or 1 for an argument other than -s.
+ */
+export i32 main() {
+    Text<128> arguments = process.args();
+    str option = trimmed(arguments.as_str());
+    bool more = option == "-s";
+    if (!option.is_empty() && !more) {
+        ulib.println("usage: ip [-s]");
+        return 1;
+    }
+    NetInfo info = case net.info() of {
+        Ok(value) -> value;
+        Err(_) -> ({
+            ulib.println("eth0: down (no network)");
+            return 0;
+        });
+    };
+    Text<18> mac = net.format_mac(info);
+    Text<16> address = net.format_ip(info.address);
+    ulib.print("eth0: mac ");
+    ulib.print(mac.as_str());
+    ulib.print(" inet ");
+    ulib.print(address.as_str());
+    ulib.print("/");
+    count_of(info.prefix_length, "");
+    ulib.println("");
+    NetCounters counters = info.counters;
+    ulib.print("rx ");
+    count_of(counters.rx_frames, " frames, tx ");
+    count_of(counters.tx_frames, " frames, dropped ");
+    count_of(dropped(counters), "");
+    ulib.println("");
+    if (more) { details(counters); }
+    return 0;
+}

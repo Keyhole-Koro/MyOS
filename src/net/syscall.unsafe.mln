@@ -1,0 +1,222 @@
+/**
+ * Network syscall boundary.
+ *
+ * Copies each NET_* record, and the bytes it names, between the caller's
+ * memory and kernel buffers, then hands the request to the stack (net.mln).
+ * Every range a call names -- its record, result_out, a datagram's data or
+ * the buffer it is received into -- is checked before the stack acts, so a
+ * call the kernel answers with BadAddress sends, binds or takes nothing.
+ * Result and NetError values cross intact.
+ *
+ * A request that has to wait for the network answers Err(Pending) and arms
+ * ProcessSignal::NET for the calling thread; the stack raises it for the
+ * caller's process when the answer may have changed. The handlers run with
+ * interrupts off, so nothing can raise it between that answer and the arming.
+ */
+namespace net_syscall;
+
+import { Result } from "@std/core/result.mln";
+import { OsCall, OsServiceError } from "@contracts/myos/services.contract.mln";
+import { ProcessSignal } from "@contracts/myos/syscall.contract.mln";
+import myos_net_args from "@contracts/myos/net-args.contract.mln";
+import {
+    NetError, NetInfo, PingReply, UdpReceived,
+    NetInfoArgs, NetPingArgs, NetPingResultArgs, NetUdpBindArgs,
+    NetUdpSendArgs, NetUdpRecvArgs, NetUdpCloseArgs
+} from "@contracts/myos/net-args.contract.mln";
+import net from "net.mln";
+import endian from "endian.mln";
+import scheduler from "@kernel/kernel/scheduler.mln";
+import user_memory from "@os/syscall/user_memory.mln";
+import { UserAddress } from "@std/core/address.mln";
+import { Pid } from "@contracts/process/control.contract.mln";
+
+// A datagram's bytes on their way in or out.
+char g_data[512];   // myos_net_args.UDP_DATA_MAX
+
+/**
+ * Whether service is the one A's contract binds it to, so a record is only
+ * ever read under its own service number.
+ * @param service Requested OsService wire value.
+ * @return Whether service selects A.
+ */
+bool accept<A: OsCall>(i32 service) {
+    return service == A::service();
+}
+
+/**
+ * Copies the caller's argument record.
+ * @param caller Calling process.
+ * @param user_args User address of the caller's record.
+ * @param out Kernel copy of the record.
+ * @return false when the record is not the caller's to read; out is then not filled.
+ */
+bool fetch<A>(Pid caller, UserAddress user_args, A *out) {
+    return user_memory.copy_in(caller, user_args, (char*)out, sizeof(A));
+}
+
+/**
+ * Checks a record's reply slot before the operation that fills it runs.
+ * @param caller Calling process.
+ * @param user_out The record's result_out user address.
+ * @return false when the slot is not the caller's to write.
+ */
+bool answerable<T>(Pid caller, T *user_out) {
+    return user_memory.writable(caller, UserAddress((i32)user_out), sizeof(T));
+}
+
+/**
+ * Writes a service result to the reply slot named by an argument record.
+ * @param caller Calling process.
+ * @param user_out The record's result_out user address.
+ * @param value Kernel copy of the result.
+ */
+void reply<T>(Pid caller, T *user_out, T *value) {
+    user_memory.copy_out(caller, UserAddress((i32)user_out), (char*)value, sizeof(T));
+}
+
+/**
+ * Arms ProcessSignal::NET for the calling thread when the answer is Pending,
+ * and clears it otherwise, so a wait after a final answer is not cut short by
+ * news that answer already gave.
+ * @param pending Whether the answer is Err(Pending).
+ */
+void arm_for(bool pending) {
+    if (pending) { scheduler.arm_notification(ProcessSignal::NET); }
+    else { scheduler.disarm_notification(ProcessSignal::NET); }
+}
+
+/**
+ * Whether a result is Err(Pending).
+ * @param result A NET_* answer.
+ */
+bool is_pending<T>(Result<T, NetError> result) {
+    return case result of {
+        Err(NetError::Pending) -> true;
+        _ -> false;
+    };
+}
+
+/**
+ * NET_UDP_SEND: copies the datagram's data in, then sends it.
+ * handle() has checked the record and result_out.
+ * @param caller Calling process.
+ * @param args Kernel copy of the caller's NetUdpSendArgs.
+ */
+void udp_send_user(Pid caller, NetUdpSendArgs *args) {
+    i32 length = args->length;
+    Result<_, NetError> result = Err(NetError::TooLong);
+    if (length < 0) {
+        result = Err(NetError::BadArgs);
+    } else if (length <= myos_net_args.UDP_DATA_MAX) {
+        if (!user_memory.copy_in(caller, UserAddress((i32)args->data), &g_data[0], length)) { return; }
+        result = net.udp_send(caller, args->port, args->destination, args->destination_port,
+                              endian.view((i32)(&g_data[0]), length));
+    }
+    reply<Result<_, NetError>>(caller, args->result_out, &result);
+}
+
+/**
+ * NET_UDP_RECV: takes a datagram into the kernel buffer, then copies it out.
+ * handle() has checked the record, result_out and the whole buffer.
+ * @param caller Calling process.
+ * @param args Kernel copy of the caller's NetUdpRecvArgs.
+ */
+void udp_recv_user(Pid caller, NetUdpRecvArgs *args) {
+    i32 capacity = args->capacity;
+    if (capacity < 0) { capacity = 0; }
+    if (capacity > myos_net_args.UDP_DATA_MAX) { capacity = myos_net_args.UDP_DATA_MAX; }
+    Result<UdpReceived, NetError> result =
+        net.udp_recv(caller, args->port, args->timeout, endian.view((i32)(&g_data[0]), capacity));
+    case result of {
+        Ok(received) -> ({
+            user_memory.copy_out(caller, UserAddress((i32)args->buffer), &g_data[0], received.length);
+        });
+        Err(_) -> _;
+    };
+    arm_for(is_pending<UdpReceived>(result));
+    reply<Result<UdpReceived, NetError>>(caller, args->result_out, &result);
+}
+
+/**
+ * Dispatches a network service OS_CALL request.
+ *
+ * accept() matches service against each record's bound OsService, so a
+ * record is only ever read under its own service number. Each operation then
+ * checks the ranges it names and does nothing unless all are the caller's:
+ * the kernel answers a refused one with BadAddress.
+ *
+ * @param caller Calling process: the owner of the pings and ports it makes.
+ * @param service Network service code (NET_INFO .. NET_UDP_CLOSE).
+ * @param args Virtual address of argument structure in caller's memory.
+ * @return Ok(_) when the request was handled, or Err(UnknownService).
+ */
+export Result<_, OsServiceError> handle(Pid caller, i32 service, UserAddress args) {
+    NetInfoArgs info;
+    if (accept<NetInfoArgs>(service)) {
+        if (fetch<NetInfoArgs>(caller, args, &info)
+            && answerable<Result<NetInfo, NetError>>(caller, info.result_out)) {
+            Result<NetInfo, NetError> result = net.info();
+            reply<Result<NetInfo, NetError>>(caller, info.result_out, &result);
+        }
+        return Ok(_);
+    }
+    NetPingArgs ping;
+    if (accept<NetPingArgs>(service)) {
+        if (fetch<NetPingArgs>(caller, args, &ping)
+            && answerable<Result<_, NetError>>(caller, ping.result_out)) {
+            Result<_, NetError> result = net.ping(caller, ping.destination, ping.sequence);
+            reply<Result<_, NetError>>(caller, ping.result_out, &result);
+        }
+        return Ok(_);
+    }
+    NetPingResultArgs ping_result;
+    if (accept<NetPingResultArgs>(service)) {
+        if (fetch<NetPingResultArgs>(caller, args, &ping_result)
+            && answerable<Result<PingReply, NetError>>(caller, ping_result.result_out)) {
+            Result<PingReply, NetError> result = net.ping_result(caller, ping_result.sequence);
+            arm_for(is_pending<PingReply>(result));
+            reply<Result<PingReply, NetError>>(caller, ping_result.result_out, &result);
+        }
+        return Ok(_);
+    }
+    NetUdpBindArgs bind;
+    if (accept<NetUdpBindArgs>(service)) {
+        if (fetch<NetUdpBindArgs>(caller, args, &bind)
+            && answerable<Result<i32, NetError>>(caller, bind.result_out)) {
+            Result<i32, NetError> result = net.udp_bind(caller, bind.port);
+            reply<Result<i32, NetError>>(caller, bind.result_out, &result);
+        }
+        return Ok(_);
+    }
+    NetUdpSendArgs send;
+    if (accept<NetUdpSendArgs>(service)) {
+        if (fetch<NetUdpSendArgs>(caller, args, &send)
+            && answerable<Result<_, NetError>>(caller, send.result_out)
+            && user_memory.readable(caller, UserAddress((i32)send.data), send.length)) {
+            udp_send_user(caller, &send);
+        }
+        return Ok(_);
+    }
+    NetUdpRecvArgs recv;
+    if (accept<NetUdpRecvArgs>(service)) {
+        if (fetch<NetUdpRecvArgs>(caller, args, &recv)
+            && answerable<Result<UdpReceived, NetError>>(caller, recv.result_out)
+            && user_memory.writable(caller, UserAddress((i32)recv.buffer), recv.capacity)) {
+            udp_recv_user(caller, &recv);
+        }
+        return Ok(_);
+    }
+    NetUdpCloseArgs close;
+    if (accept<NetUdpCloseArgs>(service)) {
+        if (fetch<NetUdpCloseArgs>(caller, args, &close)) { net.udp_close(caller, close.port); }
+        return Ok(_);
+    }
+    return Err(OsServiceError::UnknownService(service));
+}
+
+/**
+ * Lets go of the ports and pings of a process that has ended.
+ * @param pid Process that has ended.
+ */
+export void process_gone(Pid pid) { net.process_gone(pid); }

@@ -1,0 +1,237 @@
+namespace app;
+
+import ulib from "../lib/ulib.mln";
+import net from "@std/hosted/net.mln";
+import process from "@std/hosted/process.mln";
+import { Atomic } from "@std/sync/atomic.mln";
+import { Result } from "@std/core/result.mln";
+import { Option } from "@std/core/option.mln";
+import { Text } from "@std/text/text.mln";
+import str from "@std/text/str.mln";
+import myos_net_args from "@contracts/myos/net-args.contract.mln";
+import { NetError, PingReply } from "@contracts/myos/net-args.contract.mln";
+import { ThreadError } from "@contracts/process/thread.contract.mln";
+
+// ping <address> [-c count]: sends ICMP echo requests one second apart (four
+// unless -c says otherwise, 1 to 65535, before or after the address) and
+// prints each reply and its round-trip time, then what share came back.
+//
+//     PING 10.0.0.2: 56 data bytes
+//     64 bytes from 10.0.0.2: icmp_seq=1 ttl=64 time=0.84 ms
+//     Request timeout for icmp_seq=2
+//     --- 10.0.0.2 ping statistics ---
+//     2 packets transmitted, 1 received, 50% packet loss
+//
+// Times assume the timer's default tick of 1 ms (the emulator's
+// --timer-interval 1000): the kernel's ticks are the clock both are read from.
+
+const i32 TICKS_PER_SECOND = 1000;   // a tick is 1 ms
+const i32 CLOCK_PER_TICK = 256;      // kernel clock units in a tick
+const i32 MOST_REQUESTS = 65535;     // a Sequence Number has 16 bits, and the first is 1
+
+// Nothing ever wakes it: a wait on it is a timed sleep.
+Atomic<i32> g_never;
+
+/**
+ * Sleeps for a number of ticks: a futex wait on a word nobody wakes ends at
+ * its timeout.
+ * @param ticks How long; nothing at all for zero or less.
+ */
+void sleep_ticks(i32 ticks) {
+    if (ticks <= 0) { return; }
+    Result<_, ThreadError> slept = g_never.wait(0, ticks);
+}
+
+/**
+ * A word of a command line: where it starts and ends.
+ * @property start Index of its first byte.
+ * @property end Index just past its last byte; equal to start when no word is left.
+ */
+struct Span {
+    i32 start;
+    i32 end;
+};
+
+/**
+ * Finds the word after `at`, skipping the spaces before it.
+ * @param line The command line.
+ * @param at Where to start looking.
+ */
+Span next_word(str line, i32 at) {
+    while (at < line.length && line.byte(at) == ' ') { at++; }
+    i32 end = at;
+    while (end < line.length && line.byte(end) != ' ') { end++; }
+    return Span { start: at, end: end };
+}
+
+/**
+ * The bytes of a word.
+ * @param line The command line.
+ * @param word Where the word is.
+ */
+str word_text(str line, Span word) {
+    Option<str> view = line.slice(word.start, word.end);
+    return case view of { Some(found) -> found; None -> ""; };
+}
+
+/**
+ * Reads a count: decimal digits only.
+ * @param text The word.
+ * @return The number, or -1 when the word is not one (or is far too big).
+ */
+i32 whole_number(str text) {
+    if (text.is_empty() || text.length > 6) { return -1; }
+    i32 value = 0;
+    i32 i = 0;
+    while (i < text.length) {
+        i32 c = text.byte(i);
+        if (c < '0' || c > '9') { return -1; }
+        value = value * 10 + (c - '0');
+        i++;
+    }
+    return value;
+}
+
+/** Prints the usage line. */
+i32 usage() {
+    ulib.println("usage: ping <address> [-c count]");
+    return 1;
+}
+
+/**
+ * Prints a round-trip time in milliseconds with two decimals, such as 0.84.
+ * @param rtt The time in kernel clock units.
+ */
+void print_ms(i32 rtt) {
+    i32 hundredths = (rtt * 100 + CLOCK_PER_TICK / 2) / CLOCK_PER_TICK;
+    ulib.print_i32(hundredths / 100);
+    ulib.print(".");
+    i32 fraction = hundredths % 100;
+    if (fraction < 10) { ulib.print("0"); }
+    ulib.print_i32(fraction);
+}
+
+/**
+ * Pings the address the arguments name.
+ * @return 0 when a reply came back, otherwise 1.
+ */
+export i32 main() {
+    Text<128> arguments = process.args();
+    str line = arguments.as_str();
+    i32 count = 4;
+    i32 ip = 0;
+    bool named = false;
+    i32 at = 0;
+    while (1) {
+        Span word = next_word(line, at);
+        if (word.start == word.end) { break; }
+        at = word.end;
+        str text = word_text(line, word);
+        if (text == "-c") {
+            Span value = next_word(line, at);
+            at = value.end;
+            count = whole_number(word_text(line, value));
+            if (count < 1 || count > MOST_REQUESTS) { return usage(); }
+        } else if (named || text.starts_with("-")) {
+            // A second address, or an option ping does not have.
+            return usage();
+        } else {
+            ip = case net.parse_ip(text) of {
+                Some(address) -> address;
+                None -> ({
+                    ulib.print("ping: ");
+                    ulib.print(text);
+                    ulib.println(": bad address");
+                    return 1;
+                });
+            };
+            named = true;
+        }
+    }
+    if (!named) { return usage(); }
+
+    Text<16> name = net.format_ip(ip);
+    bool up = case net.info() of { Ok(_) -> true; Err(_) -> false; };
+    if (!up) {
+        ulib.println("ping: no network");
+        return 1;
+    }
+    ulib.print("PING ");
+    ulib.print(name.as_str());
+    ulib.print(": ");
+    ulib.print_i32(myos_net_args.PING_DATA_LEN);
+    ulib.println(" data bytes");
+
+    i32 transmitted = 0;
+    i32 received = 0;
+    i32 sequence = 1;
+    bool going = true;
+    while (going && sequence <= count) {
+        // Ticks this ping took, so the next one goes a second after it.
+        i32 spent = 0;
+        Result<_, NetError> sent = net.ping_send(ip, sequence);
+        case sent of {
+            Ok(_) -> ({ transmitted++; });
+            Err(error) -> ({
+                going = false;
+                ulib.print("ping: ");
+                if (error == NetError::Unreachable) {
+                    ulib.print(name.as_str());
+                    ulib.print(": ");
+                }
+                ulib.println(error.describe());
+            });
+        };
+        if (going) {
+            case net.ping_result(sequence) of {
+                Ok(reply) -> ({
+                    received++;
+                    spent = reply.rtt / CLOCK_PER_TICK;
+                    ulib.print_i32(reply.bytes);
+                    ulib.print(" bytes from ");
+                    ulib.print(name.as_str());
+                    ulib.print(": icmp_seq=");
+                    ulib.print_i32(sequence);
+                    ulib.print(" ttl=");
+                    ulib.print_i32(reply.ttl);
+                    ulib.print(" time=");
+                    print_ms(reply.rtt);
+                    ulib.println(" ms");
+                });
+                Err(NetError::TimedOut) -> ({
+                    spent = TICKS_PER_SECOND;
+                    ulib.print("Request timeout for icmp_seq=");
+                    ulib.print_i32(sequence);
+                    ulib.println("");
+                });
+                Err(NetError::Unreachable) -> ({
+                    going = false;
+                    ulib.print("ping: ");
+                    ulib.print(name.as_str());
+                    ulib.println(": unreachable");
+                });
+                Err(error) -> ({
+                    going = false;
+                    ulib.print("ping: ");
+                    ulib.println(error.describe());
+                });
+            };
+        }
+        if (going && sequence < count) { sleep_ticks(TICKS_PER_SECOND - spent); }
+        sequence++;
+    }
+
+    if (transmitted > 0) {
+        ulib.print("--- ");
+        ulib.print(name.as_str());
+        ulib.println(" ping statistics ---");
+        ulib.print_i32(transmitted);
+        ulib.print(" packets transmitted, ");
+        ulib.print_i32(received);
+        ulib.print(" received, ");
+        ulib.print_i32((transmitted - received) * 100 / transmitted);
+        ulib.println("% packet loss");
+    }
+    if (received > 0) { return 0; }
+    return 1;
+}

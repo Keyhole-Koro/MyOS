@@ -1,0 +1,208 @@
+/**
+ * Ethernet II frames: what the network card sends and receives.
+ *
+ * MyNet hands over a frame from its destination address to the end of its
+ * payload. The preamble before it and the frame check sequence (FCS) after
+ * it belong to the wire and never reach this code.
+ *
+ *   offset  size  field
+ *        0     6  destination address: the MAC address of the receiver, or
+ *                 ff:ff:ff:ff:ff:ff (broadcast) for every host on the link
+ *        6     6  source address: the sender's MAC address
+ *       12     2  EtherType: what the payload is (0x0800 IPv4, 0x0806 ARP)
+ *       14     -  payload, 46..1500 bytes on a real wire (see `pad`)
+ *
+ * A frame that begins ff ff ff ff ff ff 52 54 00 12 34 56 08 06 is an ARP
+ * packet that 52:54:00:12:34:56 sends to every host on the link.
+ *
+ * This stack speaks IPv4 and ARP only: `parse` turns down any other EtherType
+ * (IPv6 0x86DD, a VLAN tag 0x8100, an 802.3 length below 0x0600), so the
+ * receive path drops those frames.
+ */
+namespace ethernet;
+
+import { Bytes } from "endian.mln";
+import { Result } from "@std/core/result.mln";
+import { Eq } from "@std/core/cmp.mln";
+
+/** Length of the header: two addresses and the EtherType. */
+export const i32 HEADER_LEN = 14;
+/** The shortest frame Ethernet sends, without the 4-byte FCS (64 with it). */
+export const i32 MIN_FRAME_LEN = 60;
+/**
+ * The MTU: the largest IPv4 packet this stack starts. An echo reply mirrors
+ * its request, so it can be longer, up to what the card's longest frame
+ * (1518 bytes) holds after the header: 1504 bytes.
+ */
+export const i32 MTU = 1500;
+/** EtherType of an IPv4 packet. */
+export const i32 TYPE_IPV4 = 0x0800;
+/** EtherType of an ARP packet. */
+export const i32 TYPE_ARP = 0x0806;
+
+/**
+ * A MAC address: the six bytes that name a network card on its link,
+ * written 02:00:00:00:00:01. Compare two with `==`.
+ * @property octets The six bytes in the order they are sent.
+ */
+export struct MacAddr {
+    u8 octets[6];
+};
+
+/** Two addresses are equal when all six bytes are. */
+export impl Eq for MacAddr {
+    bool (MacAddr self) eq(MacAddr other) {
+        i32 i = 0;
+        while (i < self.octets.length) {
+            if (self.octets[i] != other.octets[i]) { return false; }
+            i++;
+        }
+        return true;
+    }
+}
+
+/**
+ * The address a:b:c:d:e:f, so `mac(2, 0, 0, 0, 0, 1)` is 02:00:00:00:00:01.
+ * @param a First byte.
+ * @param b Second byte.
+ * @param c Third byte.
+ * @param d Fourth byte.
+ * @param e Fifth byte.
+ * @param f Sixth byte.
+ * @return The address; only the low 8 bits of each argument are used.
+ */
+export MacAddr mac(i32 a, i32 b, i32 c, i32 d, i32 e, i32 f) {
+    MacAddr m = MacAddr {};
+    m.octets[0] = (u8)(a & 0xFF);
+    m.octets[1] = (u8)(b & 0xFF);
+    m.octets[2] = (u8)(c & 0xFF);
+    m.octets[3] = (u8)(d & 0xFF);
+    m.octets[4] = (u8)(e & 0xFF);
+    m.octets[5] = (u8)(f & 0xFF);
+    return m;
+}
+
+/**
+ * The broadcast address ff:ff:ff:ff:ff:ff: a frame sent to it reaches every
+ * host on the link.
+ * @return The broadcast address.
+ */
+export MacAddr broadcast() {
+    return mac(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF);
+}
+
+/**
+ * Whether this is the broadcast address ff:ff:ff:ff:ff:ff.
+ * @return True for broadcast.
+ */
+export bool (MacAddr m) is_broadcast() {
+    MacAddr everyone = broadcast();
+    return m == everyone;
+}
+
+/**
+ * Reads the six bytes of a MAC address.
+ * @param data Where the address is.
+ * @param offset Offset of its first byte.
+ * @return The address (bytes outside `data` read as 0).
+ */
+export MacAddr read_mac(Bytes data, i32 offset) {
+    MacAddr m = MacAddr {};
+    i32 i = 0;
+    while (i < m.octets.length) {
+        m.octets[i] = (u8)data.byte(offset + i);
+        i++;
+    }
+    return m;
+}
+
+/**
+ * Writes the six bytes of a MAC address.
+ * @param data Where the address goes.
+ * @param offset Offset of its first byte.
+ * @param m The address.
+ */
+export void write_mac(Bytes data, i32 offset, MacAddr m) {
+    i32 i = 0;
+    while (i < m.octets.length) {
+        data.put_byte(offset + i, m.octets[i]);
+        i++;
+    }
+}
+
+/**
+ * A received Ethernet frame, taken apart.
+ * @property destination Bytes 0..5: who the frame is for (this host, or broadcast).
+ * @property source Bytes 6..11: who sent it.
+ * @property ethertype Bytes 12..13: TYPE_IPV4 or TYPE_ARP.
+ * @property payload Byte 14 to the end of the frame. It may end in padding
+ *           that the packet inside does not count (see `pad`).
+ */
+export struct EthernetFrame {
+    MacAddr destination;
+    MacAddr source;
+    i32 ethertype;
+    Bytes payload;
+};
+
+/** Why a frame was not accepted. */
+export enum EthernetError {
+    TooShort,      // fewer than HEADER_LEN bytes: no room for the header
+    UnknownType,   // an EtherType other than TYPE_IPV4 and TYPE_ARP
+}
+
+/**
+ * Takes a received frame apart. The length is checked before any field is
+ * read.
+ * @param frame The frame, from the destination address to the end of the
+ *              payload.
+ * @return The frame's fields, or why it is dropped.
+ */
+export Result<EthernetFrame, EthernetError> parse(Bytes frame) {
+    if (frame.len() < HEADER_LEN) { return Err(EthernetError::TooShort); }
+    i32 ethertype = frame.be16(12);
+    if (ethertype != TYPE_IPV4 && ethertype != TYPE_ARP) {
+        return Err(EthernetError::UnknownType);
+    }
+    EthernetFrame parsed = EthernetFrame {
+        destination: read_mac(frame, 0),
+        source: read_mac(frame, 6),
+        ethertype: ethertype,
+        payload: frame.from(HEADER_LEN)
+    };
+    return Ok(parsed);
+}
+
+/**
+ * Writes the 14-byte header at the start of a frame buffer; the payload
+ * goes after it, at `frame.from(HEADER_LEN)`.
+ * @param frame The frame buffer.
+ * @param destination Bytes 0..5: who the frame is for.
+ * @param source Bytes 6..11: this host's address.
+ * @param ethertype Bytes 12..13: TYPE_IPV4 or TYPE_ARP.
+ * @return HEADER_LEN; or 0 when `frame` is shorter than that, and then
+ *         nothing is written.
+ */
+export i32 write_header(Bytes frame, MacAddr destination, MacAddr source, i32 ethertype) {
+    if (frame.len() < HEADER_LEN) { return 0; }
+    write_mac(frame, 0, destination);
+    write_mac(frame, 6, source);
+    frame.put_be16(12, ethertype);
+    return HEADER_LEN;
+}
+
+/**
+ * Pads a short frame with zero bytes to MIN_FRAME_LEN, the shortest frame
+ * Ethernet sends (a 42-byte ARP packet goes out as 60 bytes). The packet
+ * inside keeps its own length, so a receiver ignores the padding.
+ * @param frame The frame buffer.
+ * @param length Bytes of the frame written so far.
+ * @return The length to send: MIN_FRAME_LEN when `length` was shorter (the
+ *         bytes in between are now zero), otherwise `length` itself. A
+ *         buffer shorter than MIN_FRAME_LEN is left as it is.
+ */
+export i32 pad(Bytes frame, i32 length) {
+    if (length < 0 || length >= MIN_FRAME_LEN || frame.len() < MIN_FRAME_LEN) { return length; }
+    frame.fill(length, MIN_FRAME_LEN - length, 0);
+    return MIN_FRAME_LEN;
+}

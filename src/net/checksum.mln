@@ -1,0 +1,125 @@
+/**
+ * The Internet checksum (RFC 1071), which IPv4, ICMP and UDP carry in their
+ * headers so a receiver can tell a damaged packet from a good one.
+ *
+ * The sender adds up the bytes as 16-bit numbers (two bytes each, most
+ * significant first) in ones'-complement arithmetic: a carry out of the top
+ * bit is not lost but added back in at the bottom (the "end-around carry").
+ * The checksum is that sum with every bit flipped, and it goes into the
+ * header's checksum field. A receiver adds up the same bytes, checksum field
+ * included: a number plus its flipped self is 0xFFFF, so flipping the bits
+ * of the total gives 0 when nothing changed on the way.
+ *
+ * RFC 1071 works one example through. The bytes 00 01 f2 03 f4 f5 f6 f7 are
+ * the words 0001 + f203 + f4f5 + f6f7 = 0x2ddf0. The carry 2 above the low
+ * 16 bits comes back in: ddf0 + 2 = ddf2. The checksum is ~ddf2 = 220d.
+ *
+ * A sum is kept between 0 and 0xFFFF, so it can be carried from one range of
+ * bytes to the next: UDP's checksum adds a pseudo-header that is never sent,
+ * then the datagram itself.
+ */
+namespace checksum;
+
+import { Bytes } from "endian.mln";
+
+/**
+ * Folds everything above the low 16 bits of `sum` back into them, so a value
+ * of any size becomes a sum the functions below can continue.
+ * @param sum Any value; its 32 bits count as unsigned.
+ * @return The same ones'-complement sum, 0..0xFFFF.
+ */
+i32 fold(i32 sum) {
+    sum = (sum & 0xFFFF) + ((sum >> 16) & 0xFFFF);
+    // The first fold can carry once more: 0xFFFF + 0xFFFF = 0x1FFFE.
+    sum = (sum & 0xFFFF) + ((sum >> 16) & 0xFFFF);
+    return sum;
+}
+
+/**
+ * Adds one 16-bit word to a sum with the end-around carry.
+ * @param sum The sum so far, 0..0xFFFF.
+ * @param word The word, 0..0xFFFF.
+ * @return The new sum, 0..0xFFFF.
+ */
+i32 add_word(i32 sum, i32 word) {
+    i32 total = sum + word;
+    // A carry out of bit 15 (0x10000) comes back in as 1: subtract 0x10000, add 1.
+    if (total > 0xFFFF) { total = total - 0xFFFF; }
+    return total;
+}
+
+/**
+ * Adds the bytes of `data` to a running sum, two at a time as 16-bit words
+ * read most significant byte first. An odd last byte is the high byte of a
+ * word whose low byte is 0, so only the last range of a chain may have an
+ * odd length.
+ * @param sum The sum so far: 0 to start, or what `add` or `pseudo_header`
+ *            returned.
+ * @param data The bytes to add.
+ * @return The new sum, 0..0xFFFF.
+ */
+export i32 add(i32 sum, Bytes data) {
+    i32 total = fold(sum);
+    i32 n = data.len();
+    i32 i = 0;
+    while (i + 1 < n) {
+        total = add_word(total, data.be16(i));
+        i = i + 2;
+    }
+    if (i < n) {
+        total = add_word(total, data.byte(i) << 8);
+    }
+    return total;
+}
+
+/**
+ * Turns a sum into the value of a checksum field: its bits flipped.
+ * @param sum A sum from `add` or `pseudo_header`.
+ * @return The checksum, 0..0xFFFF. Over bytes that already hold their
+ *         correct checksum it is 0.
+ */
+export i32 finish(i32 sum) {
+    return ~fold(sum) & 0xFFFF;
+}
+
+/**
+ * The Internet checksum of one range of bytes: `finish(add(0, data))`.
+ * Over a header whose checksum field is still 0 it is the value to store
+ * there; over a header that holds its checksum it is 0 when the header is
+ * intact.
+ * @param data The bytes.
+ * @return The checksum, 0..0xFFFF.
+ */
+export i32 compute(Bytes data) {
+    return finish(add(0, data));
+}
+
+/**
+ * The sum of the pseudo-header that UDP's checksum covers ahead of the
+ * datagram (RFC 768). It is never sent; both ends build it from the IPv4
+ * header, so a datagram that reaches the wrong address or protocol fails
+ * the check:
+ *
+ *   offset  size  field
+ *        0     4  source address
+ *        4     4  destination address
+ *        8     1  zero
+ *        9     1  protocol (17 for UDP)
+ *       10     2  UDP length: header and data, in bytes
+ *
+ * @param source IPv4 source address.
+ * @param destination IPv4 destination address.
+ * @param protocol IPv4 protocol number.
+ * @param length Length of the datagram in bytes.
+ * @return The sum, to pass on to `add` with the datagram.
+ */
+export i32 pseudo_header(i32 source, i32 destination, i32 protocol, i32 length) {
+    i32 sum = 0;
+    sum = add_word(sum, (source >> 16) & 0xFFFF);
+    sum = add_word(sum, source & 0xFFFF);
+    sum = add_word(sum, (destination >> 16) & 0xFFFF);
+    sum = add_word(sum, destination & 0xFFFF);
+    sum = add_word(sum, protocol & 0xFF);
+    sum = add_word(sum, length & 0xFFFF);
+    return sum;
+}
