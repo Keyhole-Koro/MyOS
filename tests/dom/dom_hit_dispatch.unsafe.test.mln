@@ -11,6 +11,7 @@ import dom_list from "@os/ui/dom/dom_list.mln";
 import dom_window_chrome from "@os/ui/dom/dom_window_chrome.mln";
 import dom_render from "@os/ui/dom/dom_render.mln";
 import graphics from "@os/ui/graphics.mln";
+import scheduler from "@kernel/kernel/scheduler.mln";
 import theme from "@os/ui/theme.mln";
 import heap from "@kernel/mm/heap.mln";
 import allocator from "@std/memory/allocator.mln";
@@ -366,4 +367,57 @@ void damage_added_during_a_paint_waits() {
     dom_render.render_scene();
     assert.assert_true(g_clips == 2, "the next frame paints B's rectangle");
     assert.assert_false(dom.has_damage(), "nothing is left after it");
+}
+
+// The compositor runs dom_widgets.tick() on every pass and sleeps until
+// next_timer_due(). Both read the tick count, which passes the largest i32
+// after 2^31 ticks and goes on from the smallest. The test sets the clock
+// with `.when().ret(tick)` on scheduler.ticks: the newest rule answers.
+i32 g_soon_fired = 0;
+i32 g_late_fired = 0;
+
+void on_soon(Option<Pid> owner, NodeId id, i32 arg) {
+    g_soon_fired = g_soon_fired + 1;
+}
+
+void on_late(Option<Pid> owner, NodeId id, i32 arg) {
+    g_late_fired = g_late_fired + 1;
+}
+
+/** A compositor pass's timers: those due queue their handlers, which run. */
+void run_timers() {
+    dom_widgets.tick();
+    dom.drain_events();
+}
+
+/*@Test "timers fall due by the difference of ticks, across the count's wrap" {
+    step: 20000000;
+}*/
+void timers_fall_due_across_the_wrap() {
+    heap.init();
+    allocator.configure(heap.alloc, heap.free);
+    desktop.init();
+
+    // Nine ticks before the crossing, one timer is set to fall due before it
+    // and one after it, where its tick reads as a negative number.
+    i32 top = 2147483647;
+    mock.of(scheduler.ticks).when().ret(top - 9);
+    require_node(dom_widgets.create_timer(5, on_soon));    // due at top - 4
+    require_node(dom_widgets.create_timer(20, on_late));   // due 11 ticks past top
+    i32 next = case dom_widgets.next_timer_due() of { Some(due) -> due; None -> 0; };
+    assert.assert_true(next == top - 4,
+        "the next one due is the one before the crossing, though the other's tick reads smaller");
+
+    run_timers();
+    assert.assert_true(g_soon_fired == 0 && g_late_fired == 0, "before the crossing, neither is due yet");
+    mock.of(scheduler.ticks).when().ret(top - 4);
+    run_timers();
+    assert.assert_true(g_soon_fired == 1 && g_late_fired == 0, "the first falls due on its tick, and the other waits");
+    mock.of(scheduler.ticks).when().ret(top + 10);
+    run_timers();
+    assert.assert_true(g_soon_fired == 2 && g_late_fired == 0,
+        "past the crossing, the first falls due again, and the other is a tick short");
+    mock.of(scheduler.ticks).when().ret(top + 11);
+    run_timers();
+    assert.assert_true(g_late_fired == 1, "the other falls due on its tick");
 }

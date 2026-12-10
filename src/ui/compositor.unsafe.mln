@@ -236,7 +236,10 @@ void on_press(i32 ex, i32 ey) {
             i32 slop = DOUBLE_CLICK_SLOP * dom.ui_scale();
             bool near = ex - g_title_pressed_x <= slop && g_title_pressed_x - ex <= slop
                 && ey - g_title_pressed_y <= slop && g_title_pressed_y - ey <= slop;
-            if (dom.same_node(g_title_pressed, Some(win)) && now - g_title_pressed_at < DOUBLE_CLICK_TICKS && near) {
+            // By difference, and never negative: presses 2^31 ticks or more apart are no double click.
+            i32 since = now - g_title_pressed_at;
+            bool quick = since >= 0 && since < DOUBLE_CLICK_TICKS;
+            if (dom.same_node(g_title_pressed, Some(win)) && quick && near) {
                 g_title_pressed = None;
                 dom_widgets.maximize_window(win);
                 return;
@@ -481,6 +484,16 @@ i32 cursor_shape_over(Option<NodeId> hit, i32 x, i32 y) {
 i32 g_paint_deferred = 0;
 
 /**
+ * A tick as a deadline for await_notification, which takes 0 for none: a
+ * tick that comes to 0 (the count wraps) is kept as 1, one tick late.
+ * @param tick When to wake.
+ */
+i32 deadline_at(i32 tick) {
+    if (tick == 0) { return 1; }
+    return tick;
+}
+
+/**
  * Runs the compositor event loop until the system stops.
  * Polls queued input, dispatches UI events, advances timers, and paints damaged regions.
  */
@@ -622,9 +635,9 @@ export void run() {
             // next timer says so. Come straight back for a paint held above,
             // and for a tree the requests changed under a still pointer, whose
             // hover the next pass works out.
-            deadline = case dom_widgets.next_timer_due() of { Some(due) -> due; None -> 0; };
+            deadline = case dom_widgets.next_timer_due() of { Some(due) -> deadline_at(due); None -> 0; };
             if (dom.has_damage() || dom.revision() != g_hover_revision) {
-                deadline = scheduler.ticks() + 1;
+                deadline = deadline_at(scheduler.ticks() + 1);
             }
         }
         timeline.end("pass");

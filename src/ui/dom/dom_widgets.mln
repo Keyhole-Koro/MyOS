@@ -381,6 +381,11 @@ export void dispatch_key_event(i32 type, i32 code, i32 mods) {
 
 // --- timers --------------------------------------------------------------------------------------
 
+// Ticks are compared by their difference, as the kernel's are: the count
+// passes the largest i32 after 2^31 ticks (24.8 days of 1 ms ticks) and goes
+// on from the smallest. A next_due is the current tick plus an interval, so
+// it lies less than 2^31 ticks ahead, where a difference is right.
+
 // Queue every registered timer whose period has elapsed. The compositor
 // calls this once per pass and drains the queue afterwards.
 /**
@@ -393,7 +398,7 @@ export void tick() {
         NodeId id = dom.timer_id_at(i);
         case dom.find_row(id) of {
             Some(t) -> ({
-                if (now >= t.next_due) {
+                if (now - t.next_due >= 0) {
                     t.next_due = now + t.interval;
                     dom.emit(&t, UiEventKind::TIMER, t.on_tick, 0);
                 }
@@ -414,7 +419,7 @@ export Option<i32> next_timer_due() {
         case dom.find_row(dom.timer_id_at(i)) of {
             Some(t) -> ({
                 i32 due = t.next_due;
-                bool sooner = case next of { Some(best) -> due < best; None -> true; };
+                bool sooner = case next of { Some(best) -> due - best < 0; None -> true; };
                 if (sooner) { next = Some(due); }
             });
             None -> _;
