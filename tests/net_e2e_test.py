@@ -671,7 +671,8 @@ def two_machines() -> str:
 
     # Both stacks counted every frame, and the cards agree with them and with
     # each other. None of this depends on timing: an ARP request sent again
-    # shows on both sides.
+    # (a retry, or an entry gone out of date after 60 s) shows on both sides,
+    # and no ARP count is checked against a number.
     reports = {machine.name: machine.report() for machine in (a, b)}
     for machine, line in ((a, "net: eth0 mac 02:00:00:00:00:01 inet 10.0.0.1/24"),
                           (b, "net: eth0 mac 02:00:00:00:00:02 inet 10.0.0.2/24")):
@@ -759,10 +760,20 @@ class Peer:
         self.sent += 1
 
     def next(self, timeout: float = FRAME_TIMEOUT_S) -> Optional[bytes]:
+        """A's next frame, or None when none comes in time. A learns 10.0.0.2
+        from this peer's first frame and asks for it again only once that
+        entry has gone out of date: arp.LIFETIME_TICKS (60 s) of A's clock
+        after the last ARP packet from 10.0.0.2. This peer never answers such
+        a request, and no tally here has room for it."""
         try:
-            return self._frames.get(timeout=timeout)
+            frame = self._frames.get(timeout=timeout)
         except queue.Empty:
             return None
+        if frame == a_arp_request(HOST_IP):
+            raise AssertionError("A asked for 10.0.0.2 again: its ARP entry went out of date, as it does 60 s "
+                                 "of A's clock after the last ARP packet from 10.0.0.2. Part 3 counts on "
+                                 "taking less than that.")
+        return frame
 
     def take_identification(self) -> int:
         identification = self.identification
@@ -954,12 +965,14 @@ def peer_steps(a: Machine, peer: Peer, frames: dict[str, bytes]) -> dict[str, in
         expected["icmp_in"] += 1
 
     a.focus_terminal()
+    ticks_at = kernel_symbol("g_irq_count-[scheduler:")
 
     # The Linux host's frames, answered byte for byte. A learns the host's
     # MAC address from its ARP request, and answers the datagram from it.
     peer.send(frames["arp_request"])
     peer.expect(frames["arp_reply"], "the ARP request of frames.unsafe.mln")
     handled("arp")
+    learned_at = a.read_word(ticks_at)
     peer.send(frames["echo_request"])
     peer.expect(frames["echo_reply"], "the echo request of frames.unsafe.mln")
     peer.take_identification()
@@ -1090,12 +1103,20 @@ def peer_steps(a: Machine, peer: Peer, frames: dict[str, bytes]) -> dict[str, in
     say(f"part 3: a lost request timed out, requests {', '.join(f'{gap:.2f}' for gap in gaps)} s apart; "
         f"`udp send` gave up")
 
+    # The tally holds no ARP request of A's. A learned 10.0.0.2 from the
+    # first frame, and every ARP packet from 10.0.0.2 since kept it in date,
+    # so A asks again only if its clock ran arp.LIFETIME_TICKS (60 s) past
+    # the last of them before A used the address; Peer.next fails then. A's
+    # clock moves only while the machine runs: all of this part up to here
+    # took about 8,000 ticks in a run (`took`, printed with --verbose).
+    took = (a.read_word(ticks_at) - learned_at) & 0xFFFFFFFF
     before = a.run("ip -s").counters()
     expected["dropped"] = sum(expected[key] for key in DROPPED)
     if before != expected:
         raise AssertionError("A's counters are not what was sent:\n" + "\n".join(
             f"  {key}: {before[key]}, expected {expected[key]}" for key in expected if before[key] != expected[key]))
-    say(f"part 3: {len(probes)} broken frames dropped, each counted under its reason: {before}")
+    say(f"part 3: {len(probes)} broken frames dropped, each counted under its reason, in {took} ticks of A's "
+        f"clock from learning 10.0.0.2: {before}")
     return before
 
 

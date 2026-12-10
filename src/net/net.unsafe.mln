@@ -23,7 +23,10 @@
  * the answer is given up as unreachable; a ping with no reply after 1000
  * ticks has timed out; a UDP receive can have a deadline. It takes a few
  * frames at a time and looks at its timers in between, so a peer that never
- * stops sending cannot stop the clock.
+ * stops sending cannot stop the clock. An address learned from ARP is
+ * believed for 60 s after the last ARP packet that confirmed it
+ * (arp.LIFETIME_TICKS); a packet to it after that waits while it is asked
+ * for again, as for an address never asked about.
  * Processes reach the stack through the OS_CALL services in syscall.unsafe.mln,
  * which call the exported functions below. A process waiting for an answer is
  * told by ProcessSignal::NET when there is news.
@@ -343,7 +346,8 @@ void release_waiting(i32 ip, MacAddr mac) {
  */
 Result<_, NetError> send_ip(i32 destination, i32 ip_length, i32 protocol, i32 ping) {
     i32 length = ethernet.HEADER_LEN + ip_length;
-    Option<MacAddr> cached = g_arp.lookup(destination);
+    // An entry gone out of date is no answer: the packet waits for a new one.
+    Option<MacAddr> cached = g_arp.lookup(destination, scheduler.ticks());
     case cached of {
         Some(found) -> ({
             MacAddr to = found;
@@ -387,7 +391,8 @@ Result<_, NetError> send_ip(i32 destination, i32 ip_length, i32 protocol, i32 pi
 }
 
 /**
- * Remembers an address learned from ARP and sends what waited for it.
+ * Remembers an address learned from ARP, believed for arp.LIFETIME_TICKS
+ * from now, and sends what waited for it.
  * @param ip The IPv4 address.
  * @param mac Its MAC address.
  */
@@ -462,8 +467,11 @@ i32 own_port(Pid owner, i32 port) {
  * Handles an ARP packet (RFC 826): answers a request for this machine's
  * address, and learns the sender of a request or a reply meant for it. A
  * packet meant for another address only brings up to date what the cache
- * already holds for its sender, so a host that announces a new MAC address
- * (a gratuitous ARP) is sent to there from then on.
+ * still holds for its sender, so a host that announces a new MAC address
+ * (a gratuitous ARP) is sent to there from then on. Both start the sender's
+ * lifetime in the cache over. RFC 1122 2.3.2.1 restarts it on an ARP broadcast
+ * from the host, whatever its target; this stack also restarts it on a reply
+ * meant for this machine, and on any packet that updates the entry.
  * @param payload The frame's payload.
  */
 void receive_arp(Bytes payload) {
@@ -478,8 +486,8 @@ void receive_arp(Bytes payload) {
     bool other_card = unicast(sender) && sender != g_mac;
     if (packet.tpa != g_ip) {
         // RFC 826's merge: an address the cache holds gets the new MAC
-        // address; one it does not is not added.
-        if (other_card && packet.spa != 0 && g_arp.lookup(packet.spa).is_some()) {
+        // address; one it does not hold, or holds out of date, is not added.
+        if (other_card && packet.spa != 0 && g_arp.lookup(packet.spa, scheduler.ticks()).is_some()) {
             g_arp.insert(packet.spa, sender, scheduler.ticks());
         }
         g_counters.not_for_us++;

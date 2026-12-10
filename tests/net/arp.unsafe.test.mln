@@ -25,20 +25,34 @@ Bytes linux_request() {
     return net_frames.arp_request().from(ethernet.HEADER_LEN);
 }
 
-/** Whether the cache holds `ip` with the MAC address `expected`. */
-bool holds(ArpCache cache, i32 ip, MacAddr expected) {
-    return case cache.lookup(ip) of {
+/** Whether the cache holds `ip` with the MAC address `expected` at tick `now`. */
+bool holds(borrow ArpCache cache, i32 ip, MacAddr expected, i32 now) {
+    return case cache.lookup(ip, now) of {
         Some(found) -> ({ MacAddr got = found; yield got == expected; });
         None -> false;
     };
 }
 
-/** Whether the cache has no entry for `ip`. */
-bool lacks(ArpCache cache, i32 ip) {
-    return case cache.lookup(ip) of {
+/**
+ * Whether the cache has no entry in date for `ip` at tick `now`. Like any
+ * lookup, it frees the entry when it finds one out of date.
+ */
+bool lacks(borrow ArpCache cache, i32 ip, i32 now) {
+    return case cache.lookup(ip, now) of {
         Some(_) -> false;
         None -> true;
     };
+}
+
+/** How many entries hold an address, in date or not. */
+i32 in_use(ArpCache cache) {
+    i32 n = 0;
+    i32 i = 0;
+    while (i < cache.entries.length) {
+        if (cache.entries[i].used) { n++; }
+        i++;
+    }
+    return n;
 }
 
 /*@Test "a request from Linux is read" { step: 20000000; }*/
@@ -133,14 +147,15 @@ void malformed_arp_packets_are_dropped() {
 void the_cache_keeps_eight_addresses_and_replaces_the_oldest() {
     ArpCache cache = ArpCache {};
     MacAddr linux = net_frames.linux_mac();
-    assert.assert_true(lacks(cache, net_frames.linux_ip()), "a new cache is empty");
+    assert.assert_true(lacks(&cache, net_frames.linux_ip(), 100), "a new cache is empty");
     cache.insert(net_frames.linux_ip(), linux, 100);
-    assert.assert_true(holds(cache, net_frames.linux_ip(), linux), "an inserted address is found");
-    assert.assert_true(lacks(cache, net_frames.a_ip()), "and no other");
+    assert.assert_true(holds(&cache, net_frames.linux_ip(), linux, 100), "an inserted address is found");
+    assert.assert_true(lacks(&cache, net_frames.a_ip(), 100), "and no other");
 
     MacAddr moved = ethernet.mac(2, 0, 0, 0, 0, 0x22);
     cache.insert(net_frames.linux_ip(), moved, 101);
-    assert.assert_true(holds(cache, net_frames.linux_ip(), moved), "inserting it again brings its MAC address up to date");
+    assert.assert_true(holds(&cache, net_frames.linux_ip(), moved, 101),
+        "inserting it again brings its MAC address up to date");
 
     // Seven more fill the cache: 10.0.0.2 (time 101), then 10.0.0.10..16 (times 110..116).
     i32 i = 0;
@@ -148,22 +163,22 @@ void the_cache_keeps_eight_addresses_and_replaces_the_oldest() {
         cache.insert(ipv4.address(10, 0, 0, 10 + i), ethernet.mac(2, 0, 0, 0, 1, i), 110 + i);
         i++;
     }
-    assert.assert_true(holds(cache, net_frames.linux_ip(), moved), "the update took no second entry");
+    assert.assert_true(holds(&cache, net_frames.linux_ip(), moved, 116), "the update took no second entry");
     i = 0;
     while (i < 7) {
-        assert.assert_true(holds(cache, ipv4.address(10, 0, 0, 10 + i), ethernet.mac(2, 0, 0, 0, 1, i)),
+        assert.assert_true(holds(&cache, ipv4.address(10, 0, 0, 10 + i), ethernet.mac(2, 0, 0, 0, 1, i), 116),
             "all eight are held");
         i++;
     }
     // Learning 10.0.0.10 again makes it the newest, so 10.0.0.2 is now the oldest.
     cache.insert(ipv4.address(10, 0, 0, 10), ethernet.mac(2, 0, 0, 0, 1, 0), 120);
     cache.insert(ipv4.address(10, 0, 0, 30), ethernet.mac(2, 0, 0, 0, 3, 0), 121);
-    assert.assert_true(lacks(cache, net_frames.linux_ip()), "a ninth address replaces the oldest");
-    assert.assert_true(holds(cache, ipv4.address(10, 0, 0, 30), ethernet.mac(2, 0, 0, 0, 3, 0)), "and is held");
-    assert.assert_true(holds(cache, ipv4.address(10, 0, 0, 10), ethernet.mac(2, 0, 0, 0, 1, 0)),
+    assert.assert_true(lacks(&cache, net_frames.linux_ip(), 121), "a ninth address replaces the oldest");
+    assert.assert_true(holds(&cache, ipv4.address(10, 0, 0, 30), ethernet.mac(2, 0, 0, 0, 3, 0), 121), "and is held");
+    assert.assert_true(holds(&cache, ipv4.address(10, 0, 0, 10), ethernet.mac(2, 0, 0, 0, 1, 0), 121),
         "an address learned again is not the oldest");
     cache.insert(ipv4.address(10, 0, 0, 31), ethernet.mac(2, 0, 0, 0, 3, 1), 122);
-    assert.assert_true(lacks(cache, ipv4.address(10, 0, 0, 11)), "the next ninth replaces the next oldest");
+    assert.assert_true(lacks(&cache, ipv4.address(10, 0, 0, 11), 122), "the next ninth replaces the next oldest");
 }
 
 /*@Test "the cache tells the oldest entry across a wrapped clock" { step: 20000000; }*/
@@ -178,8 +193,114 @@ void the_cache_tells_the_oldest_entry_across_a_wrapped_clock() {
     }
     // start + 7 has wrapped below zero; the oldest is still the first.
     cache.insert(ipv4.address(10, 0, 1, 99), ethernet.mac(2, 0, 0, 0, 2, 99), start + 9);
-    assert.assert_true(lacks(cache, ipv4.address(10, 0, 1, 0)), "the entry from before the wrap is the oldest");
-    assert.assert_true(holds(cache, ipv4.address(10, 0, 1, 7), ethernet.mac(2, 0, 0, 0, 2, 7)),
+    assert.assert_true(lacks(&cache, ipv4.address(10, 0, 1, 0), start + 9), "the entry from before the wrap is the oldest");
+    assert.assert_true(holds(&cache, ipv4.address(10, 0, 1, 7), ethernet.mac(2, 0, 0, 0, 2, 7), start + 9),
         "an entry from after the wrap is kept");
-    assert.assert_true(holds(cache, ipv4.address(10, 0, 1, 99), ethernet.mac(2, 0, 0, 0, 2, 99)), "and the new one held");
+    assert.assert_true(holds(&cache, ipv4.address(10, 0, 1, 99), ethernet.mac(2, 0, 0, 0, 2, 99), start + 9),
+        "and the new one held");
+}
+
+/*@Test "an entry is believed for 60 s after it was confirmed, then freed" { step: 20000000; }*/
+void an_entry_is_believed_for_its_lifetime() {
+    ArpCache cache = ArpCache {};
+    MacAddr linux = net_frames.linux_mac();
+    i32 ip = net_frames.linux_ip();
+    cache.insert(ip, linux, 1000);
+    assert.assert_true(holds(&cache, ip, linux, 1000 + arp.LIFETIME_TICKS - 1),
+        "a tick short of its lifetime, the entry is believed");
+    assert.assert_true(lacks(&cache, ip, 1000 + arp.LIFETIME_TICKS), "at its lifetime it is out of date: a miss");
+    assert_eq<i32>(in_use(cache), 0, "and the lookup freed its slot");
+
+    // A lookup is no confirmation: an entry found on the way lasts no longer.
+    cache.insert(ip, linux, 5000);
+    assert.assert_true(holds(&cache, ip, linux, 5000 + 30000), "halfway through, it is found");
+    assert.assert_true(lacks(&cache, ip, 5000 + arp.LIFETIME_TICKS),
+        "at its lifetime from the insert, it is not: the lookup did not extend it");
+    assert_eq<i32>(in_use(cache), 0, "and its slot is freed");
+
+    // A slot freed so is free again: eight addresses fill the cache, the
+    // first goes out of date, and the address after it takes its slot.
+    cache.insert(ipv4.address(10, 0, 0, 10), ethernet.mac(2, 0, 0, 0, 1, 0), 100000);
+    i32 i = 1;
+    while (i < 8) {
+        cache.insert(ipv4.address(10, 0, 0, 10 + i), ethernet.mac(2, 0, 0, 0, 1, i), 150000 + i);
+        i++;
+    }
+    assert_eq<i32>(in_use(cache), 8, "eight addresses fill the cache");
+    assert.assert_true(lacks(&cache, ipv4.address(10, 0, 0, 10), 100000 + arp.LIFETIME_TICKS),
+        "the first is out of date");
+    assert_eq<i32>(in_use(cache), 7, "and its slot is free");
+    cache.insert(ipv4.address(10, 0, 0, 30), ethernet.mac(2, 0, 0, 0, 3, 0), 160001);
+    assert.assert_true(holds(&cache, ipv4.address(10, 0, 0, 30), ethernet.mac(2, 0, 0, 0, 3, 0), 160001),
+        "a new address takes it");
+    i = 1;
+    while (i < 8) {
+        assert.assert_true(holds(&cache, ipv4.address(10, 0, 0, 10 + i), ethernet.mac(2, 0, 0, 0, 1, i), 160001),
+            "and pushes out none of the seven in date");
+        i++;
+    }
+}
+
+/*@Test "an entry confirmed again is believed for another 60 s" { step: 20000000; }*/
+void an_entry_confirmed_again_is_believed_for_another_lifetime() {
+    ArpCache cache = ArpCache {};
+    MacAddr linux = net_frames.linux_mac();
+    i32 ip = net_frames.linux_ip();
+    cache.insert(ip, linux, 1000);
+    // 50 s on, an ARP packet from 10.0.0.2 confirms it again, at a new MAC address.
+    MacAddr moved = ethernet.mac(2, 0, 0, 0, 0, 0x22);
+    cache.insert(ip, moved, 51000);
+    assert.assert_true(holds(&cache, ip, moved, 1000 + arp.LIFETIME_TICKS),
+        "past its first lifetime, it is believed, at the MAC address confirmed last");
+    assert.assert_true(holds(&cache, ip, moved, 51000 + arp.LIFETIME_TICKS - 1),
+        "up to a tick short of the lifetime the confirmation started");
+    assert.assert_true(lacks(&cache, ip, 51000 + arp.LIFETIME_TICKS), "and not at its end");
+    assert_eq<i32>(in_use(cache), 0, "which frees it");
+}
+
+/*@Test "an entry's age is read by difference, across the tick count's wrap" { step: 20000000; }*/
+void an_entrys_age_is_read_across_the_wrap() {
+    ArpCache cache = ArpCache {};
+    MacAddr linux = net_frames.linux_mac();
+    i32 ip = net_frames.linux_ip();
+    // Confirmed 100 ticks before the count passes the top of i32 and goes on
+    // from the bottom, so its lifetime ends past the crossing.
+    i32 confirmed = 2147483647 - 99;
+    cache.insert(ip, linux, confirmed);
+    assert.assert_true(holds(&cache, ip, linux, confirmed + 50), "50 ticks on, before the crossing, it is believed");
+    assert.assert_true(holds(&cache, ip, linux, confirmed + 200), "200 ticks on, past the crossing, too");
+    assert.assert_true(holds(&cache, ip, linux, confirmed + arp.LIFETIME_TICKS - 1),
+        "and up to a tick short of its lifetime");
+    assert.assert_true(lacks(&cache, ip, confirmed + arp.LIFETIME_TICKS), "at its lifetime it is out of date");
+    assert_eq<i32>(in_use(cache), 0, "and freed");
+
+    // An entry left alone for 2^31 ticks or more has an age that reads
+    // negative, as if it were the newest: it is out of date all the same.
+    i32 top = 2147483647;
+    cache.insert(ip, linux, 0);
+    assert.assert_true(lacks(&cache, ip, top + 1), "an entry 2^31 ticks old is out of date");
+    // Eight addresses fill the cache at ticks 0..7, and 2^31 + 100 ticks on,
+    // all but the first are confirmed again. A ninth address takes the place
+    // of that first one, not of the oldest entry in date.
+    i32 i = 0;
+    while (i < 8) {
+        cache.insert(ipv4.address(10, 0, 1, i), ethernet.mac(2, 0, 0, 0, 2, i), i);
+        i++;
+    }
+    i32 later = top + 101;
+    i = 1;
+    while (i < 8) {
+        cache.insert(ipv4.address(10, 0, 1, i), ethernet.mac(2, 0, 0, 0, 2, i), later + i);
+        i++;
+    }
+    cache.insert(ipv4.address(10, 0, 1, 99), ethernet.mac(2, 0, 0, 0, 2, 99), later + 10);
+    i = 1;
+    while (i < 8) {
+        assert.assert_true(holds(&cache, ipv4.address(10, 0, 1, i), ethernet.mac(2, 0, 0, 0, 2, i), later + 10),
+            "every entry in date is kept");
+        i++;
+    }
+    assert.assert_true(holds(&cache, ipv4.address(10, 0, 1, 99), ethernet.mac(2, 0, 0, 0, 2, 99), later + 10),
+        "and the ninth address is held");
+    assert.assert_true(lacks(&cache, ipv4.address(10, 0, 1, 0), later + 10), "in the place of the one 2^31 ticks old");
 }

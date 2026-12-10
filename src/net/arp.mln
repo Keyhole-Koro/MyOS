@@ -155,25 +155,34 @@ export i32 write_reply(Bytes packet, MacAddr sha, i32 spa, ArpPacket request) {
 }
 
 /**
+ * Ticks an entry is believed after it was last confirmed: 60 s of 1 ms ticks,
+ * RFC 1122 2.3.2.1's "on the order of a minute". Linux believes one for 15 to
+ * 45 s (REACHABLE), then keeps it STALE and checks it when it is next used.
+ */
+export const i32 LIFETIME_TICKS = 60000;
+
+/**
  * One entry of the ARP cache.
  * @property used Whether the entry holds an address; a new cache has none.
  * @property ip The IPv4 address.
  * @property mac Its MAC address.
- * @property updated When it was last learned (the `now` given to `insert`),
- *           which gives the entry its age.
+ * @property confirmed The tick it was last learned at (the `now` given to
+ *           `insert`): its lifetime and its age count from there.
  */
 export struct ArpEntry {
     bool used;
     i32 ip;
     MacAddr mac;
-    i32 updated;
+    i32 confirmed;
 };
 
 /**
  * The ARP cache: up to 8 IPv4 addresses and their MAC addresses, so a
  * packet to a host already asked about needs no request. The zero value
- * (`ArpCache {}`) is empty. Entries do not expire; when all 8 are in use, a
- * new address takes the place of the oldest.
+ * (`ArpCache {}`) is empty. An entry is believed for LIFETIME_TICKS after
+ * `insert` last confirmed it, and after that counts as absent: a host may
+ * have changed its card, and RFC 1122 requires out-of-date entries to go.
+ * When all 8 are in date, a new address takes the place of the oldest.
  * @property entries The entries, in no particular order.
  */
 export struct ArpCache {
@@ -181,31 +190,58 @@ export struct ArpCache {
 };
 
 /**
- * The MAC address cached for `ip`.
- * @param ip An IPv4 address.
- * @return Its MAC address, or None when the cache does not hold `ip`.
+ * Whether an entry is out of date at tick `now`: confirmed LIFETIME_TICKS
+ * ago or longer. Ticks are compared by their difference, since the count
+ * wraps (it passes the largest i32 after 2^31 ticks). A difference is right
+ * only below 2^31 ticks, so an age that reads negative is an entry left
+ * alone for 2^31 ticks or more: long out of date.
+ * @param entry An entry in use.
+ * @param now The current tick.
  */
-export Option<MacAddr> (ArpCache cache) lookup(i32 ip) {
+bool out_of_date(ArpEntry entry, i32 now) {
+    i32 age = now - entry.confirmed;
+    return age >= LIFETIME_TICKS || age < 0;
+}
+
+/**
+ * The MAC address cached for `ip`. An entry out of date is freed here, and
+ * the lookup misses as though the cache had never held `ip`: the caller
+ * asks for the address again.
+ * @param ip An IPv4 address.
+ * @param now The current tick.
+ * @return Its MAC address, or None when the cache holds no entry for `ip`
+ *         in date.
+ */
+export Option<MacAddr> (borrow ArpCache cache) lookup(i32 ip, i32 now) {
     i32 i = 0;
     while (i < cache.entries.length) {
         ArpEntry entry = cache.entries[i];
-        if (entry.used && entry.ip == ip) { return Some(entry.mac); }
+        if (entry.used && entry.ip == ip) {
+            if (out_of_date(entry, now)) {
+                ArpEntry gone = ArpEntry {};
+                cache.entries[i] = gone;
+                return None;
+            }
+            return Some(entry.mac);
+        }
         i++;
     }
     return None;
 }
 
 /**
- * Remembers `mac` as `ip`'s MAC address. An entry that already holds `ip`
- * is brought up to date; otherwise a free entry is taken, and when none is
- * free, the oldest entry (the longest since it was updated) is replaced.
+ * Remembers `mac` as `ip`'s MAC address, confirmed at `now`: believed for
+ * LIFETIME_TICKS from then. An entry that already holds `ip` is brought up
+ * to date; otherwise a free entry, or one out of date, is taken, and when
+ * every entry is in date, the oldest (the longest since it was confirmed) is
+ * replaced.
  * @param ip The IPv4 address.
  * @param mac Its MAC address.
- * @param now The current time in any unit that counts up, such as the
- *            kernel's ticks. Only differences are used, so it may wrap.
+ * @param now The current tick: the kernel's tick count, 1 ms a tick. Only
+ *            differences are used, so it may wrap.
  */
 export void (borrow ArpCache cache) insert(i32 ip, MacAddr mac, i32 now) {
-    ArpEntry learned = ArpEntry { used: true, ip: ip, mac: mac, updated: now };
+    ArpEntry learned = ArpEntry { used: true, ip: ip, mac: mac, confirmed: now };
     i32 i = 0;
     while (i < cache.entries.length) {
         if (cache.entries[i].used && cache.entries[i].ip == ip) {
@@ -216,16 +252,17 @@ export void (borrow ArpCache cache) insert(i32 ip, MacAddr mac, i32 now) {
     }
     i = 0;
     while (i < cache.entries.length) {
-        if (!cache.entries[i].used) {
+        if (!cache.entries[i].used || out_of_date(cache.entries[i], now)) {
             cache.entries[i] = learned;
             return;
         }
         i++;
     }
+    // Every entry is in date here, so every age is below LIFETIME_TICKS.
     i32 oldest = 0;
     i = 1;
     while (i < cache.entries.length) {
-        if (now - cache.entries[i].updated > now - cache.entries[oldest].updated) { oldest = i; }
+        if (now - cache.entries[i].confirmed > now - cache.entries[oldest].confirmed) { oldest = i; }
         i++;
     }
     cache.entries[oldest] = learned;
