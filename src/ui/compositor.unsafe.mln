@@ -46,7 +46,9 @@ void no_ended() { }
 fn() -> void g_ended_pump = no_ended;
 /**
  * Registers the callback that releases processes that have ended. It runs on
- * this task, under the DOM lock, after the kernel says a process ended.
+ * this task, under the DOM lock, on every pass: the kernel's word that a
+ * process ended (PROCESS_ENDED) wakes the task, but it can come while the task
+ * is between that wake and its next arm, and is then lost.
  * @param pump Callback that sweeps ended processes.
  */
 export void set_ended_pump(fn() -> void pump) { g_ended_pump = pump; }
@@ -485,8 +487,6 @@ i32 g_paint_deferred = 0;
 export void run() {
     i32 prev_left = 0;
     i32 prev_right = 0;
-    // Anything that ended before the loop armed its bits.
-    bool ended = true;
 
     // paint_first_frame() already painted the desktop (called from main.mln
     // before interrupts were enabled, so that paint could not be preempted).
@@ -607,10 +607,12 @@ export void run() {
                 }
             }
 
-            if (ended) {
-                ended = false;
-                g_ended_pump();
-            }
+            // Every pass, not only after a PROCESS_ENDED wake: that bit can
+            // be raised after the wake cleared the armed bits and before
+            // the next arm, and a process whose end was missed would keep
+            // its shell waiting (and its ports held) until another ended.
+            // The sweep looks at MAX_PROCS slots and lets go of the ended.
+            g_ended_pump();
 
             // Every view of a DOM string lives inside a pass, under this lock,
             // so this is where freed text may really go.
@@ -626,7 +628,6 @@ export void run() {
             }
         }
         timeline.end("pass");
-        i32 woke = scheduler.await_notification(WAKE_BITS, deadline);
-        if (woke & KernelSignal::PROCESS_ENDED) { ended = true; }
+        scheduler.await_notification(WAKE_BITS, deadline);
     }
 }
