@@ -42,8 +42,11 @@
  *
  * On the emulator's --timeline, each frame the thread handles is a "net rx"
  * span and each frame sent a "net tx" mark. A frame the card raised its
- * interrupt for follows an "irq net"; one that waited in the card while the
- * ring was full is moved in by the thread itself, and has none.
+ * interrupt for follows the dispatch that moved it into the ring, named after
+ * the first cause it found (mouse, keyboard, timer, disk, serial, then net):
+ * "irq net", or "irq timer" when a tick came at the same service point. One
+ * that waited in the card while the ring was full is moved in by the thread
+ * itself, and follows no dispatch.
  */
 namespace net;
 
