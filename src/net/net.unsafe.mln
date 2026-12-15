@@ -35,10 +35,11 @@
  * interrupts off, so each is atomic. The thread can be preempted, so it holds
  * interrupts while it handles one frame or one pass over the timers, and every
  * exported function holds them too: nothing here is ever seen half changed.
- * That is simple, and loses nothing (the kernel catches up on the ticks it
- * missed, and the input queues are deep), but every interrupt waits while a
- * frame is handled: about 44,000 instructions for a ping's echo request,
- * about half a million for one of 1514 bytes.
+ * That is simple, and loses no input (the queues are deep), but every
+ * interrupt waits while a frame is handled: about 44,000 instructions for a
+ * ping's echo request, about half a million for one of 1514 bytes. The
+ * kernel counts the ticks that came due meanwhile afterwards, up to the 32
+ * periods the timer lets itself fall behind; past those its clock loses time.
  *
  * On the emulator's --timeline, each frame the thread handles is a "net rx"
  * span and each frame sent a "net tx" mark. A frame the card raised its
